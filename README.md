@@ -1,5 +1,47 @@
 # Dự báo điện thương phẩm — giao diện nâng cấp, lõi mô hình gốc
 
+## Chương 2 và Chương 3 — kiểm định và dự báo ngoài mẫu
+
+**Giao diện.** Nạp tệp điện thương phẩm (3) vào File Lịch Sử và tệp số liệu dự báo (1) vào File Dự Báo, vào **Đánh giá mô hình → Chương 2–3 · Optuna, 4 bậc và dự báo 11 tháng**. Chọn ngân sách Optuna, chạy thí nghiệm và tải ZIP chứa bảng Excel, hai hình PNG và nhật ký tham số. Nhánh nghiên cứu dùng lịch tổng hợp và k mặc định ghi trong báo cáo. Các điều chỉnh lịch/seed trên thanh bên áp dụng cho luồng dự báo vận hành.
+
+**Chạy lại trên Python 3.12.** Đặt hai tệp Excel cạnh `app.py` và chạy tại thư mục dự án. Lệnh thứ hai chạy đủ 24 trial cho mỗi mô hình, tổng thương phẩm, kiểm định cuốn chiếu và hai kịch bản dài hạn.
+
+```bash
+python -m pip install -r requirements.txt
+python -m forecast.ablation "Du lieu dien thuong pham 2023-2025(3).xlsx" --actuals "Du lieu dien thuong pham 2023-2025(3).xlsx" --forecast-inputs "ban so lieu du bao(1).xlsx" --score-through 2026-10 --out ket_qua
+```
+
+Để chỉ chạy Optuna, dùng lệnh sau. Thêm `--study optuna.json` vào lệnh ablation để dùng lại kết quả đã lưu. Chương trình kiểm tra dấu vân tay dữ liệu phát triển trước khi dùng tham số. Tệp `ket_qua/optuna.json` trong gói là nghiên cứu 48 trial trên chuỗi tổng trong sheet hiển thị.
+
+```bash
+python -m forecast.tuning_optuna "Du lieu dien thuong pham 2023-2025(3).xlsx" --trials 24 --out optuna.json
+```
+
+### Giao thức thực nghiệm
+
+- Mặc định đọc sheet hiển thị `Bang tinh 5 tppt`. Tệp (3) có một chuỗi sản lượng tổng. Có thể kiểm định đa cấp độ với tệp khác có số nhóm trên sheet hiển thị bằng `--sheet`, `--features-sheet` và `--components`. Báo cáo chỉ xuất kết quả thí nghiệm.
+- `forecast/diagnostics.py` xuất ADF (chọn độ trễ theo AIC), KPSS (độ trễ tự động), ACF/PACF đến 12 tháng và ma trận Pearson kèm số cặp hợp lệ. `y_log = log1p(Tổng thương phẩm / Ngay_Tuong_Duong)`. Chuỗi chẩn đoán hồi cứu có 36 tháng. Dự báo từng mốc tự học lại đường xu hướng trên tập huấn luyện của chính mốc đó.
+- Optuna (TPE) tối thiểu hóa trung bình WAPE của bốn bậc cho **tổng sản lượng**, dùng 6 tháng validation 01–06/2024 và luôn fit lại trên lịch sử trước tháng chấm. 12 tháng đầu 2023 tạo tập học ban đầu. Mỗi mô hình dùng một bộ tham số chung cho mọi bậc và mọi phụ tải. Trial 0 dùng cấu hình tham chiếu. Seed của bộ lấy mẫu và mô hình đều là 42. MLP so sánh ReLU và tanh.
+- Bậc 1 học sản lượng tháng. Bậc 2 học sản lượng chia ngày tương đương. Bậc 3 thêm log1p. Bậc 4 tách hồi quy tuyến tính trên chỉ số tháng và học phần dư. NN và XGBoost đều trải qua bốn bậc. Với NN, chuẩn hóa X và đích ở mọi bậc giúp bộ giải xử lý cả sản lượng mức hàng trăm triệu kWh. Mọi phép chuẩn hóa đều fit trong tập học. Dự báo được hoàn nguyên về kWh và chặn dưới tại 0.
+- Cuốn chiếu ngoài mẫu từ 07/2024 đến 12/2025. Tổng thương phẩm có 18 tháng được chấm. Với mốc cố định 12/2025, mỗi nhánh fit một lần cho toàn bộ 01–11/2026. Nhiệt độ và độ ẩm dự báo lấy bằng trung bình cùng tháng trong các năm trước mốc. Dùng lịch tổng hợp dựng sẵn và giả định tương lai có 0 ngày cắt điện.
+- `--forecast-inputs` dùng trực tiếp nhiệt độ, độ ẩm trong sheet hiển thị `Sheet1` của tệp đầu vào cho 11 tháng 2026, theo khóa Năm/Tháng. Tệp đầu vào chứa thêm tháng 12 ngoài kỳ đánh giá. Mô hình lấy sản lượng và các đặc trưng khi huấn luyện từ tệp lịch sử. Kịch bản dùng thời tiết từ tệp là dự báo có điều kiện vì chưa có bằng chứng các giá trị thời tiết đã sẵn có tại 12/2025. `Tong_11_thang_2026` trình bày kịch bản này. Kịch bản đối chứng dùng trung bình các năm trước và bảng chi tiết có đầy đủ cả hai.
+- `--actuals` là tệp số đối chiếu, chỉ dùng để tính sai số. Bỏ tùy chọn này vẫn xuất đủ 11 tháng dự báo. Trong dữ liệu đã gửi, 780.000.000 kWh của 11/2026 là số ước. Mặc định chấm đến 10/2026. Chỉ thay `--score-through` khi đã có số chốt tương ứng.
+- MAE, RMSE và thời gian chạy dùng đơn vị cột kết quả. MAPE và Max APE loại tháng có thực tế bằng 0. WAPE = 100 × tổng sai số tuyệt đối / tổng trị tuyệt đối thực tế. R² dùng tổng bình phương sai lệch quanh trung bình thực tế. Bỏ trống kết quả khi mẫu số bằng 0. Wilcoxon hai phía ghép các lỗi tuyệt đối theo cùng tháng, đối chiếu ba cặp bậc liền kề, cặp 1–4 và hai mô hình ở cùng bậc. Hiệu chỉnh Holm trên các đối chiếu định trước theo từng kịch bản. Cỡ mẫu nhỏ và sự phụ thuộc thời gian hạn chế sức mạnh kiểm định.
+- Thời gian fit gồm chuẩn hóa, tách xu hướng nếu có và học bộ ước lượng. Thời gian predict gồm dự báo và hoàn nguyên. Đơn vị ms/lần fit và ms/lô dự báo. Thời gian phụ thuộc máy chạy. Các cảnh báo hội tụ của MLP được đếm trong báo cáo.
+
+### Đọc các kết quả
+
+| Tệp hoặc sheet | Nội dung |
+|---|---|
+| `Tong_thuong_pham`, `Tong_11_thang_2026` | Chỉ số tổng và bảng 11 tháng của 8 nhánh |
+| `So_sanh_4_bac`, `Du_bao_tung_thang` | Mục tiêu, mốc chốt, nhãn cuối, số dự báo, số được chấm |
+| `Wilcoxon`, `Thoi_gian` | Số cặp, p thô, p Holm và thời gian đo từng lần |
+| `Pham_vi_du_lieu` | Số tháng huấn luyện và số kỳ chấm điểm |
+| `ADF_KPSS`, `Tuong_quan`, `So_cap_tuong_quan` | Thống kê, p, cảnh báo cận p KPSS, r và cỡ mẫu |
+| `Optuna`, `Phuong_phap` | Tất cả trial, cấu hình |
+| `acf_pacf.png`, `tuong_quan.png` | Hình độ phân giải cao để chèn vào luận văn |
+
+
 > **Cập nhật 10/11/2026:** Bản mã này tích hợp lịch ghi chú và phân tích hệ số k từ điện nhận/giao. Hãy đọc [HUONG_DAN_CAP_NHAT_GITHUB.md](HUONG_DAN_CAP_NHAT_GITHUB.md) trước khi cập nhật GitHub. `app.py` sử dụng thư mục `forecast/`; cả `app.py` và `chay_web.py` đều được hỗ trợ làm điểm khởi động Streamlit. Các nội dung và kết quả kiểm tra ở những phần cũ bên dưới mô tả phiên bản trước, không chứng minh bản mới đã chạy trên môi trường Streamlit của người dùng.
 
 Phiên bản `2.1.0-loi-goc`. Bộ mã đầy đủ phát triển từ mã nguồn Lê Minh Trí đã cung cấp và giao diện v2. Mục tiêu của bản này là khôi phục phép tính gốc, không thay đổi mô hình để tạo kết quả khác.

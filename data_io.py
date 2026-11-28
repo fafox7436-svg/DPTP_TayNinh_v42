@@ -42,13 +42,22 @@ def canonical(value: object) -> str:
     return ALIASES.get(normalize(value), str(value).strip())
 
 
+def visible_sheet_names(book: pd.ExcelFile) -> list[str]:
+    """List visible worksheets without opening their cells."""
+    if book.engine == "openpyxl":
+        return [ws.title for ws in book.book.worksheets if ws.sheet_state == "visible"]
+    if book.engine == "xlrd":
+        return [s.name for s in book.book.sheets() if s.visibility == 0]
+    raise InputError("Cần đọc Excel bằng openpyxl hoặc xlrd để kiểm tra trạng thái sheet.")
+
+
 def inspect_workbook(data: bytes) -> list[tuple[str, int]]:
     if not data or len(data) > MAX_BYTES:
         raise InputError("Tệp trống hoặc lớn hơn 20 MB. Chỉ nhập bảng tổng hợp theo tháng.")
     try:
         book = pd.ExcelFile(io.BytesIO(data))
         candidates = []
-        for sheet in book.sheet_names:
+        for sheet in visible_sheet_names(book):
             preview = pd.read_excel(book, sheet_name=sheet, header=None, nrows=30)
             for index, row in preview.iterrows():
                 if {YEAR, MONTH}.issubset({canonical(x) for x in row.dropna()}):

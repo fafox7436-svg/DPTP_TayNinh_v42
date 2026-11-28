@@ -535,7 +535,7 @@ def render_interactive_day_marker(available_ym: list[tuple[int, int]],
 def render_find_seed(df_train, df_input, holiday_map, k_default,
                      holiday_dates, outage_dates_map):
     st.subheader('🔬 Find Seed')
-    st.warning('Find Seed là công cụ thử nghiệm. Seed được chọn theo giá trị mục tiêu không được dùng để tính MAE/MAPE/RMSE.')
+    st.info('Find Seed tìm kết quả gần số mục tiêu nhập tay. Để đánh giá sai số ngoài mẫu, dùng thí nghiệm Optuna trong tab Đánh giá mô hình.')
     if df_train is None or df_input is None:
         st.caption('Cần dữ liệu lịch sử và dự báo hợp lệ.')
         return
@@ -611,7 +611,7 @@ for _k_name, _k_val in st.session_state.pop('_pending_common_k', {}).items():
 with st.sidebar:
     st.header('⚙️ Cấu hình mô hình')
     seed_val = st.number_input('Random Seed dự báo', value=42, step=1)
-    st.caption('Backtest luôn dùng seed 42 để đánh giá khách quan và nhất quán.')
+    st.caption('Backtest cố định seed 42 để tái lập kết quả. Mục Chương 2–3 trong tab Đánh giá mô hình chọn siêu tham số bằng Optuna.')
     st.divider()
     st.write('**Hệ số chung mặc định (k)**')
     st.caption('Để tính từ file điện nhận/giao: mở tab 🧮 Tính hệ số k, tải file, '
@@ -919,6 +919,8 @@ with tabs[3]:
 
 # ----------------------------- Đánh giá -----------------------------
 with tabs[4]:
+    from forecast.study_ui import render_study
+    render_study(f_train, f_input)
     st.subheader('Đánh giá độ chính xác bằng backtest theo thời gian')
     st.info('Kiểm định hiện tại là dự báo một bước: huấn luyện đến tháng ngay trước tháng kiểm định, '
             'dùng các biến đầu vào có trong file và seed 42. Chương trình chưa tự tái dựng số ước '
