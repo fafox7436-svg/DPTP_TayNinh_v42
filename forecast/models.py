@@ -1,4 +1,4 @@
-"""Ba mô hình và xu hướng tuyến tính; giữ cấu trúc mô hình gốc."""
+"""Xu hướng tuyến tính trong miền log và mô hình học phần dư."""
 from __future__ import annotations
 
 import numpy as np
@@ -7,67 +7,72 @@ from sklearn.ensemble import RandomForestRegressor
 from sklearn.linear_model import LinearRegression
 from sklearn.neural_network import MLPRegressor
 from sklearn.preprocessing import StandardScaler
-import xgboost as xgb
+from xgboost import XGBRegressor
 
-from .config import FEATURES
+from .config import FEATURES, DAILY, RAW, DIRECT, EQ, EST_MODEL, HYBRID, LAGS, LAG_MODEL, SIGNAL, TREND
 from .data import tao_dac_trung
 
 
-def chay_mo_hinh_goc(df_train: pd.DataFrame, df_input: pd.DataFrame,
-                      holidays_map: dict, k_dict: dict, seed: int = 42,
-                      holiday_dates: pd.DataFrame | None = None,
-                      outage_dates_map: dict | None = None):
-    df_train = tao_dac_trung(df_train.copy(), holidays_map, holiday_dates,
-                             outage_dates_map, k_dict)
-    df_input = tao_dac_trung(df_input.copy(), holidays_map, holiday_dates,
-                             outage_dates_map, k_dict)
-    start_year = df_train['Năm'].min()
+def fit_models(train, future, seed, compare=False):
+    # Điểm vào chung cho dự báo thật và mọi mốc kiểm định.
+    cols = [c for c in FEATURES if c in train and c in future and c != 'Bien_Ngoai_Sinh']
+    x, xp = train[cols], future[cols]
+    if not np.isfinite(x).all().all() or not np.isfinite(xp).all().all():
+        raise ValueError('Đặc trưng lịch và thời tiết dùng cho mô hình phải có số hữu hạn.')
+    if (train[EQ] <= 0).any() or (future[EQ] <= 0).any():
+        raise ValueError('Ngày tương đương phải dương.')
+    y = np.log1p(train['Tổng thương phẩm'].to_numpy() / train[EQ].to_numpy())
 
-    def create_time_index(row):
-        return (row['Năm'] - start_year) * 12 + row['Tháng']
+    def time(frame):
+        return (frame['Năm'] * 12 + frame['Tháng']).to_numpy().reshape(-1, 1)
 
-    df_train['Time_Index'] = df_train.apply(create_time_index, axis=1)
-    df_input['Time_Index'] = df_input.apply(create_time_index, axis=1)
-    if 'Ngay_Tuong_Duong' not in df_train.columns or 'Ngay_Tuong_Duong' not in df_input.columns:
-        raise ValueError('Không tính được ngày tương đương.')
-
-    valid_cols = [c for c in FEATURES if c in df_train.columns and c in df_input.columns]
-    data_train = df_train.dropna(subset=valid_cols + ['Tổng thương phẩm'])
-    if data_train.empty:
-        raise ValueError('Không có dữ liệu lịch sử hợp lệ để huấn luyện.')
-    if (data_train['Ngay_Tuong_Duong'] <= 0).any():
-        raise ValueError('Số ngày tương đương của lịch sử phải lớn hơn 0. Kiểm tra hệ số k.')
-    if (df_input['Ngay_Tuong_Duong'] <= 0).any():
-        raise ValueError('Số ngày tương đương dự báo phải lớn hơn 0. Kiểm tra hệ số k.')
-
-    X_train = data_train[valid_cols]
-    y_train_base_daily = data_train['Tổng thương phẩm'] / data_train['Ngay_Tuong_Duong']
-    y_train_log = np.log1p(y_train_base_daily)
-
+    trend = LinearRegression().fit(time(train), y)
+    baseline = trend.predict(time(future))
+    residual = y - trend.predict(time(train))
     scaler = StandardScaler()
-    X_train_scaled = scaler.fit_transform(X_train)
-    X_pred = df_input[valid_cols].fillna(0)
+    nn = MLPRegressor(hidden_layer_sizes=(10, 15, 10), activation='relu', solver='lbfgs',
+                      alpha=0.1, max_iter=5000, random_state=seed)
+    nn.fit(scaler.fit_transform(x), y)
+    rf = RandomForestRegressor(n_estimators=200, random_state=seed, n_jobs=1).fit(x, residual)
 
-    nn = MLPRegressor(hidden_layer_sizes=(10, 15, 10), activation='relu',
-                      solver='lbfgs', alpha=0.1, max_iter=5000, random_state=seed)
-    nn.fit(X_train_scaled, y_train_log)
-    trend_model = LinearRegression()
-    trend_model.fit(data_train[['Time_Index']], y_train_log)
-    trend_future = trend_model.predict(df_input[['Time_Index']])
-    y_residual = y_train_log - trend_model.predict(data_train[['Time_Index']])
+    def boosted(features, outcome):
+        model = XGBRegressor(n_estimators=100, learning_rate=.05, max_depth=4,
+                             reg_alpha=.1, random_state=seed, n_jobs=1)
+        model.fit(train[features], outcome)
+        return model.predict(future[features])
 
-    rf = RandomForestRegressor(n_estimators=200, random_state=seed)
-    rf.fit(X_train, y_residual)
-    xg = xgb.XGBRegressor(n_estimators=100, learning_rate=0.05,
-                          max_depth=4, reg_alpha=0.1, random_state=seed)
-    xg.fit(X_train, y_residual)
+    log_predictions = {
+        'Neural Network': nn.predict(scaler.transform(xp)),
+        'Random Forest': baseline + rf.predict(xp),
+        HYBRID: baseline + boosted(cols, residual), TREND: baseline,
+    }
+    if compare:
+        log_predictions[DIRECT] = boosted(cols, y)
+        with_lags = cols + LAGS
+        log_predictions[LAG_MODEL] = baseline + boosted(with_lags, residual)
+        # XGBoost gère les données historiques manquantes. Aucun remplacement par le réalisé.
+        log_predictions[EST_MODEL] = np.full(len(future), np.nan)
+        if train[SIGNAL].notna().sum() >= 12 and future[SIGNAL].notna().all():
+            log_predictions[EST_MODEL] = baseline + boosted(with_lags + [SIGNAL], residual)
 
-    pred_nn_base = np.expm1(nn.predict(scaler.transform(X_pred)))
-    pred_rf_base = np.expm1(rf.predict(X_pred) + trend_future)
-    pred_xg_base = np.expm1(xg.predict(X_pred) + trend_future)
-    pred_trend_base = np.expm1(trend_future)
-    pred_nn = pred_nn_base * df_input['Ngay_Tuong_Duong']
-    pred_rf = pred_rf_base * df_input['Ngay_Tuong_Duong']
-    pred_xg = pred_xg_base * df_input['Ngay_Tuong_Duong']
-    pred_trend = pred_trend_base * df_input['Ngay_Tuong_Duong']
-    return pred_nn, pred_rf, pred_xg, pred_trend
+    predictions = {}
+    for name, log_value in log_predictions.items():
+        values = np.expm1(log_value) * future[EQ].to_numpy()
+        if not (compare and name == EST_MODEL and np.isnan(log_value).all()) and not np.isfinite(values).all():
+            raise ValueError(f'{name}: dự báo vượt miền số hữu hạn.')
+        predictions[name] = np.maximum(values, 0)
+    if compare:
+        volume = train['Tổng thương phẩm'].to_numpy()
+        predictions[RAW] = np.maximum(0, boosted(cols, volume))
+        predictions[DAILY] = np.maximum(0, boosted(cols, volume / train[EQ]) * future[EQ].to_numpy())
+    return predictions
+
+
+def chay_mo_hinh_goc(df_train, df_input, holidays_map, k_dict, seed=42,
+                     holiday_dates=None, outage_dates_map=None):
+    """Giao diện tương thích cho các mã gọi bốn chuỗi dự báo."""
+    train = tao_dac_trung(df_train.copy(), holidays_map, holiday_dates, outage_dates_map, k_dict)
+    future = tao_dac_trung(df_input.copy(), holidays_map, holiday_dates, outage_dates_map, k_dict)
+    result = fit_models(train, future, seed)
+    return tuple(pd.Series(result[m], index=future.index)
+                 for m in ('Neural Network', 'Random Forest', 'XGBoost', 'Xu hướng'))

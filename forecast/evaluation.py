@@ -1,68 +1,68 @@
-"""Backtest theo thời gian và các chỉ số MAE, MAPE, RMSE."""
-from __future__ import annotations
-
-import math
+"""Kiểm định tái hiện từng lần phát hành ngày 14, ghép cặp theo tháng đích."""
 import numpy as np
 import pandas as pd
 
-from .models import chay_mo_hinh_goc
-
-MODEL_NAMES = ["Neural Network", "Random Forest", "XGBoost"]
-
-
-def _metrics(actual: np.ndarray, pred: np.ndarray) -> dict[str, float]:
-    actual = np.asarray(actual, dtype=float)
-    pred = np.asarray(pred, dtype=float)
-    mae = float(np.mean(np.abs(actual - pred)))
-    rmse = float(math.sqrt(np.mean((actual - pred) ** 2)))
-    mask = actual != 0
-    mape = float(np.mean(np.abs((actual[mask] - pred[mask]) / actual[mask])) * 100) if mask.any() else np.nan
-    return {"MAE": mae, "RMSE": rmse, "MAPE (%)": mape}
+from .config import DEFAULT_K, ENERGY, EST_MODEL, EST_BASE, MODELS, SEASONAL
+from .data import tao_dac_trung
+from .issued import HOLIDAY_COUNTS, forecast_one, prepare_history
 
 
-def backtest_expanding(df_history: pd.DataFrame, holidays_map: dict, k_dict: dict,
-                       holiday_dates: pd.DataFrame | None = None,
-                       outage_dates_map: dict | None = None,
-                       n_months: int = 12, seed: int = 42,
-                       min_train_months: int = 12) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Kiểm định walk-forward: mỗi tháng chỉ dùng dữ liệu trước tháng đó để train."""
-    required = {"Năm", "Tháng", "Tổng thương phẩm"}
-    missing = required.difference(df_history.columns)
-    if missing:
-        raise ValueError(f"Thiếu cột để backtest: {', '.join(sorted(missing))}")
-    hist = df_history.copy().sort_values(["Năm", "Tháng"]).reset_index(drop=True)
-    hist = hist[pd.to_numeric(hist["Tổng thương phẩm"], errors="coerce").notna()].reset_index(drop=True)
-    if len(hist) <= min_train_months:
-        raise ValueError(f"Cần nhiều hơn {min_train_months} tháng lịch sử để backtest.")
+def metrics(actual, pred):
+    actual, pred = np.asarray(actual, float), np.asarray(pred, float)
+    errors = pred - actual
+    ae = np.abs(errors)
+    nonzero = actual != 0
+    denom = np.abs(actual) + np.abs(pred)
+    total = np.abs(actual).sum()
+    ss = ((actual - actual.mean()) ** 2).sum()
+    return {'Số kỳ': len(actual), 'MAE (kWh)': ae.mean(), 'RMSE (kWh)': np.sqrt((errors ** 2).mean()),
+            'MAPE (%)': (ae[nonzero] / np.abs(actual[nonzero])).mean() * 100 if nonzero.any() else np.nan,
+            'Số kỳ MAPE': int(nonzero.sum()), 'WAPE (%)': 100 * ae.sum() / total if total else np.nan,
+            'sMAPE (%)': 200 * np.divide(ae, denom, out=np.zeros_like(ae), where=denom > 0).mean(),
+            'Bias (kWh)': errors.mean(), 'R²': 1 - (errors ** 2).sum() / ss if ss else np.nan}
 
-    first_test = max(min_train_months, len(hist) - int(n_months))
+
+def summarize(detail):
     rows = []
-    for idx in range(first_test, len(hist)):
-        train = hist.iloc[:idx].copy()
-        target = hist.iloc[[idx]].copy()
-        pred_nn, pred_rf, pred_xg, _ = chay_mo_hinh_goc(
-            train, target, holidays_map, k_dict, seed=seed,
-            holiday_dates=holiday_dates, outage_dates_map=outage_dates_map,
-        )
-        actual = float(target["Tổng thương phẩm"].iloc[0])
-        row = {
-            "Năm": int(target["Năm"].iloc[0]),
-            "Tháng": int(target["Tháng"].iloc[0]),
-            "Thực Tế": actual,
-            "Neural Network": float(pred_nn.iloc[0] if hasattr(pred_nn, "iloc") else pred_nn[0]),
-            "Random Forest": float(pred_rf.iloc[0] if hasattr(pred_rf, "iloc") else pred_rf[0]),
-            "XGBoost": float(pred_xg.iloc[0] if hasattr(pred_xg, "iloc") else pred_xg[0]),
-        }
-        for model in MODEL_NAMES:
-            row[f"Sai số {model}"] = row[model] - actual
-            row[f"APE {model} (%)"] = abs(row[model] - actual) / abs(actual) * 100 if actual != 0 else np.nan
-        rows.append(row)
+    for stage, segment in detail[detail['Giai đoạn'] != 'Tháng đệm'].groupby('Giai đoạn', sort=False):
+        groups = [('Đủ các kỳ', segment)]
+        paired = segment.dropna(subset=[EST_MODEL])
+        estimate_only = segment.dropna(subset=[EST_BASE])
+        if 0 < len(estimate_only) < len(segment) and not estimate_only.index.equals(paired.index):
+            groups.append(('Có phương án số ước cùng kỳ', estimate_only))
+        if not paired.empty:
+            groups.append(('Có dự báo dùng số ước', paired))
+        for group, data in groups:
+            for model in MODELS:
+                if data[model].isna().any():
+                    continue
+                values = metrics(data['Thực tế chốt'], data[model])
+                ref = (data[SEASONAL] - data['Thực tế chốt']).abs().mean()
+                skill = 100 * (1 - values['MAE (kWh)'] / ref) if ref > 0 else np.nan
+                rows.append({'Giai đoạn': stage, 'Tập so sánh': group, 'Mô hình': model,
+                             **values, 'Giảm MAE so với cùng kỳ (%)': skill})
+    return pd.DataFrame(rows)
 
+
+def backtest(history, snapshots, default_holidays, n_months, test_months):
+    prepared = prepare_history(history, default_holidays)
+    # First eligible target needs 12 closed months plus the current (unchốt) month.
+    if not (1 <= test_months <= n_months - 2 and n_months <= len(prepared) - 13):
+        raise ValueError('Cần đủ tháng cho tập phát triển và tập kiểm tra cuối, sau 12 tháng chốt ban đầu.')
+    selected = prepared.index[-n_months:]
+    # Dựng lịch đích chỉ từ năm/tháng. Không truyền thực đo thời tiết, cắt điện hay k của phiên.
+    calendar = tao_dac_trung(prepared.loc[selected, ['Năm', 'Tháng']], HOLIDAY_COUNTS,
+                             default_holidays, k_dict=DEFAULT_K)
+    rows = []
+    for i, target in enumerate(selected):
+        row = forecast_one(prepared, target, snapshots, calendar.loc[[target]])
+        first_test = n_months - test_months
+        if i == first_test - 1:
+            row['Giai đoạn'] = 'Tháng đệm'
+        else:
+            row['Giai đoạn'] = 'Phát triển' if i < first_test else 'Kiểm tra cuối'
+        row['Thực tế chốt'] = float(prepared.at[target, ENERGY])
+        row['Tháng có Tết'] = bool(calendar.at[target, 'So_Ngay_Tet_Am'])
+        rows.append(row)
     detail = pd.DataFrame(rows)
-    metric_rows = []
-    for model in MODEL_NAMES:
-        vals = _metrics(detail["Thực Tế"].to_numpy(), detail[model].to_numpy())
-        metric_rows.append({"Mô hình": model, **vals, "Số tháng": len(detail)})
-    metrics = pd.DataFrame(metric_rows).sort_values(["MAPE (%)", "RMSE", "MAE"]).reset_index(drop=True)
-    metrics.insert(1, "Xếp hạng", range(1, len(metrics) + 1))
-    return metrics, detail
+    return summarize(detail), detail
