@@ -140,10 +140,9 @@ def render_empirical_k_calculator(holiday_dates, outage_dates_map, k_default,
                                     index=next_month.month - 1, key='daily_k_target_month'))
     first_target = dt.date(target_y, target_m, 1)
     prev = first_target - dt.timedelta(days=1)
-    suggested_asof = dt.date(prev.year, prev.month, 10)
+    as_of = dt.date(prev.year, prev.month, 14)
     with c3:
-        as_of = st.date_input('Ngày chốt dự báo', value=suggested_asof,
-                              key=f'daily_k_asof_{target_y}_{target_m}')
+        st.metric('Ngày chốt dự báo', as_of.strftime('%d/%m/%Y'))
     st.caption('Chỉ dùng số liệu ngày trước ngày chốt. Cần lưu bản dữ liệu thực sự có vào ngày chốt '
                'để tránh sử dụng số liệu đã được chỉnh sửa về sau.')
     if as_of >= first_target:

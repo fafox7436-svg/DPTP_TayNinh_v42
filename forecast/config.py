@@ -34,3 +34,24 @@ DEFAULT_K = {"T2": 0.95, "T7": 0.94, "CN": 0.79,
              "Le": 0.56, "Tet": 0.40, "CatDien": 0.50}
 
 FEATURES = ["Tháng", "Năm", "Nhiệt độ TB", "Độ ẩm", "Mua_Nong", "Mua_Mua", "Bien_Ngoai_Sinh"]
+
+ENERGY = 'Tổng thương phẩm'
+ISSUE = 'Ngày phát hành'
+ESTIMATE = 'Ước thương phẩm tháng phát hành'
+WEATHER = ['Nhiệt độ TB', 'Độ ẩm']
+FUTURE_WEATHER = ['Nhiệt độ dự báo', 'Độ ẩm dự báo']
+PLAN_DAYS = 'Ngày tương đương kế hoạch'
+SNAP_COLS = [ISSUE, ESTIMATE, *FUTURE_WEATHER, PLAN_DAYS]
+EQ = 'Ngay_Tuong_Duong'
+LAGS = ['Suất tháng t-2', 'Suất cùng kỳ', 'Suất trung bình 3 tháng chốt']
+SIGNAL = 'Tăng trưởng từ số ước'
+SEASONAL = 'Cùng kỳ năm trước'
+TREND = 'Xu hướng'
+RAW = 'XGBoost trên tổng kWh'
+DAILY = 'XGBoost trên kWh/ngày tương đương'
+DIRECT = 'XGBoost chưa tách xu hướng'
+HYBRID = 'XGBoost'
+LAG_MODEL = 'Hybrid + độ trễ'
+EST_MODEL = 'Hybrid + độ trễ + số ước 14'
+EST_BASE = 'Số ước × tỷ lệ chuyển tháng cùng kỳ'
+MODELS = [SEASONAL, EST_BASE, TREND, RAW, DAILY, DIRECT, HYBRID, LAG_MODEL, EST_MODEL, 'Random Forest', 'Neural Network']

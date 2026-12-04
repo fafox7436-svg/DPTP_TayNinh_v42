@@ -5,7 +5,7 @@ import importlib.util
 import unittest
 
 
-HAS_RUNTIME = all(importlib.util.find_spec(name) for name in ('streamlit', 'plotly', 'xgboost', 'requests', 'bs4'))
+HAS_RUNTIME = all(importlib.util.find_spec(name) for name in ('streamlit', 'plotly', 'xgboost'))
 
 SCRIPT = '''
 import io, runpy

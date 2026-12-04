@@ -1,0 +1,136 @@
+import unittest
+from io import BytesIO
+
+import numpy as np
+import pandas as pd
+from openpyxl import load_workbook
+
+from forecast.config import DEFAULT_K, ENERGY, ESTIMATE, ISSUE, EST_MODEL, MODELS, PLAN_DAYS, SNAP_COLS
+from forecast.data import tao_dac_trung
+from forecast.evaluation import backtest, metrics
+from forecast.issued import forecast_one, issue_for, prepare_history, read_snapshots
+from reporting import excel_bytes
+
+
+def dataset():
+    idx = pd.period_range('2023-01', periods=48, freq='M')
+    x = np.arange(len(idx))
+    history = pd.DataFrame({'Năm': idx.year, 'Tháng': idx.month, ENERGY: 50_000 + x * 740 + x % 5 * 300,
+                            'Nhiệt độ TB': 25 + x % 5, 'Độ ẩm': 70 + x % 10})
+    snapshots = pd.DataFrame({ISSUE: [issue_for(p) for p in idx],
+                              ESTIMATE: 52_000 + x * 720, 'Nhiệt độ dự báo': 28.0})
+    return history, snapshots
+
+
+class IssuedTests(unittest.TestCase):
+    def setUp(self):
+        self.history, self.raw = dataset()
+        self.target = pd.Period('2026-12', freq='M')
+        self.calendar = tao_dac_trung(self.history.iloc[[-1]][['Năm', 'Tháng']], {}, k_dict=DEFAULT_K)
+
+    def predict(self, history, raw):
+        snapshots = read_snapshots(raw)
+        return forecast_one(prepare_history(history, None), self.target, snapshots, self.calendar)
+
+    def test_cutoff_excludes_current_month_and_all_future_actuals_and_snapshots(self):
+        original = self.predict(self.history, self.raw)
+        self.assertEqual(original[ISSUE], '2026-11-14')
+        self.assertEqual(original['Tháng chốt cuối'], '2026-10')
+        self.assertEqual(original[ESTIMATE], self.raw.iloc[-1][ESTIMATE])
+        contaminated = self.history.copy()
+        contaminated.loc[46:, [ENERGY, 'Nhiệt độ TB', 'Độ ẩm', 'Số ngày cắt điện']] = [99_000_000, 50, 99, 14]
+        contaminated['Số ngày cắt điện'] = contaminated['Số ngày cắt điện'].fillna(0)
+        future = pd.concat([self.raw, pd.DataFrame([{ISSUE: pd.Timestamp('2026-12-14'), ESTIMATE: 1}])])
+        changed = self.predict(contaminated, future)
+        for model in MODELS:
+            self.assertAlmostEqual(original[model], changed[model])
+        self.assertEqual(original['Cùng kỳ năm trước'], self.history.iloc[-13][ENERGY])
+        expected = self.raw.iloc[-1][ESTIMATE] * self.history.iloc[-13][ENERGY] / self.history.iloc[-14][ENERGY]
+        self.assertAlmostEqual(original['Số ước × tỷ lệ chuyển tháng cùng kỳ'], expected)
+
+    def test_missing_estimate_keeps_only_eligible_branches(self):
+        raw = self.raw.copy()
+        raw.loc[raw.index[-1], ESTIMATE] = np.nan
+        partial = self.predict(self.history, raw)
+        self.assertTrue(np.isnan(partial[EST_MODEL]))
+        self.assertTrue(np.isfinite(partial['XGBoost']))
+        self.assertTrue(np.isnan(self.predict(self.history, self.raw.iloc[[-1]])[EST_MODEL]))
+
+    def test_frozen_days_scale_all_calendar_models(self):
+        old = self.predict(self.history, self.raw)
+        new = self.raw.copy()
+        new.loc[new.index[-1], PLAN_DAYS] = 20.
+        changed = self.predict(self.history, new)
+        self.assertAlmostEqual(changed['XGBoost'] / old['XGBoost'], 20. / old['Ngày tương đương'])
+        self.assertEqual(changed['Nguồn ngày tương đương'], 'Bản lưu ngày 14')
+
+    def test_malformed_vintages_and_gaps(self):
+        with self.assertRaises(ValueError):
+            read_snapshots(pd.concat([self.raw, self.raw]))
+        with self.assertRaises(ValueError):
+            read_snapshots(pd.DataFrame({ISSUE: ['15/11/2026'], ESTIMATE: [345]}))
+        with self.assertRaisesRegex(ValueError, 'thiếu số thương phẩm chốt tháng 2026-10'):
+            self.predict(self.history.iloc[:-3], self.raw)
+        with self.assertRaisesRegex(ValueError, '2023-12'):
+            prepare_history(self.history.drop(11), None)
+        self.assertEqual(issue_for(pd.Period('2027-01', freq='M')), pd.Timestamp('2026-12-14'))
+
+    def test_test_window_embargo_and_paired_coverage(self):
+        raw = self.raw.copy()
+        raw.loc[raw.index[-1], ESTIMATE] = np.nan
+        scores, detail = backtest(self.history, read_snapshots(raw), None, 7, 3)
+        self.assertEqual(detail['Giai đoạn'].tolist(), ['Phát triển']*3 + ['Tháng đệm'] + ['Kiểm tra cuối']*3)
+        test = scores[scores['Giai đoạn'].eq('Kiểm tra cuối')]
+        full = test[test['Tập so sánh'].eq('Đủ các kỳ')]
+        paired = test[test['Tập so sánh'].eq('Có dự báo dùng số ước')]
+        self.assertNotIn(EST_MODEL, full['Mô hình'].tolist())
+        self.assertEqual(set(paired['Mô hình']), set(MODELS))
+        self.assertEqual(set(paired['Số kỳ']), {2})
+        self.assertEqual(set(full['Số kỳ']), {3})
+        self.assertEqual(metrics([0, 2], [0, 3])['Số kỳ MAPE'], 1)
+        self.assertTrue(np.isnan(metrics([0, 0], [0, 0])['R²']))
+
+
+class InterfaceTests(unittest.TestCase):
+    def test_upload_forecast_backtest_export_and_snapshot_roundtrip(self):
+        from streamlit.testing.v1 import AppTest
+        script = """
+from io import BytesIO
+import runpy
+import streamlit as st
+from forecast.config import ISSUE, ESTIMATE, SNAP_COLS, ENERGY
+from reporting import excel_bytes
+import pandas as pd
+
+idx = pd.period_range('2023-01', periods=28, freq='M')
+hist = pd.DataFrame({'Năm':idx.year, 'Tháng':idx.month, ENERGY:range(50000,50028)})
+target = pd.DataFrame({'Năm':[2025], 'Tháng':[6]})
+snap = pd.DataFrame({ISSUE: [dt.start_time + pd.Timedelta(days=13) for dt in idx], ESTIMATE:range(51000,51028)})
+bundle = excel_bytes({'Lich_su':hist, 'Du_bao':target, 'Ban_luu_14':snap})
+def uploader(label, **kw):
+    if kw.get('key') == 'snapshot_input' or label.startswith(('📚', '🔮')):
+        return BytesIO(bundle)
+    return [] if kw.get('accept_multiple_files') else None
+st.file_uploader = uploader
+old = st.download_button
+def download(label, **kw):
+    if label == 'Tải báo cáo Excel':
+        st.session_state['test_export'] = kw['data']
+    return old(label, **kw)
+st.download_button = download
+runpy.run_path('chay_web.py', run_name='__main__')
+"""
+        app = AppTest.from_string(script).run(timeout=60)
+        self.assertFalse(list(app.exception))
+        next(b for b in app.button if b.label == 'Chạy dự báo').click().run(timeout=60)
+        self.assertFalse(list(app.exception))
+        self.assertIn('res_output', app.session_state)
+        next(n for n in app.number_input if n.label == 'Tổng số tháng đánh giá cuối chuỗi').set_value(4).run(timeout=60)
+        next(b for b in app.button if b.label == 'Chạy kiểm định').click().run(timeout=60)
+        self.assertFalse(list(app.exception))
+        self.assertIn('evaluation', app.session_state)
+        archive = app.session_state['test_export']
+        self.assertTrue({'Ban_luu_14', 'Danh_gia', 'Du_bao_mo_hinh'}.issubset(load_workbook(BytesIO(archive)).sheetnames))
+        restored = read_snapshots(pd.read_excel(BytesIO(archive), sheet_name='Ban_luu_14'))
+        self.assertEqual(len(restored), 1)
+        self.assertGreater(restored[PLAN_DAYS].iloc[0], 0)
