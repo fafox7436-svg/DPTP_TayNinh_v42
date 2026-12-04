@@ -27,6 +27,7 @@ def normalize(value: object) -> str:
 
 
 ALIASES = {
+    "trang thai": "Trạng thái",
     "nam": YEAR, "year": YEAR, "thang": MONTH, "month": MONTH,
     "tong thuong pham": ENERGY, "dien thuong pham": ENERGY,
     "san luong": ENERGY, "energy": ENERGY,

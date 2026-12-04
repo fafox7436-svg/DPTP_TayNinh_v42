@@ -1,16 +1,4 @@
-"""Dashboard dự báo phụ tải điện tỉnh Tây Ninh.
-
-Bản nâng cấp theo phê duyệt:
-- Backtest theo thời gian + MAE/MAPE/RMSE.
-- Lịch từng ngày, xử lý lễ/cuối tuần/cắt điện trùng nhau.
-- Xuất Excel nhiều sheet.
-- Dashboard Streamlit + Plotly.
-- Cấu trúc lịch trực quan (7 cột T2-CN) & công cụ đánh dấu ngày nghỉ/cắt điện theo từng ngày.
-- Module tính toán khách quan bộ hệ số k trực tiếp từ nhiều file Điện nhận - Điện giao ngày.
-
-Ba mô hình cốt lõi (Neural Network, Random Forest, XGBoost) vẫn giữ cấu trúc
-và tham số theo mã nguồn gốc của tác giả Lê Minh Trí.
-"""
+"""Dự báo điện thương phẩm Tây Ninh tại kỳ phát hành ngày 14."""
 from __future__ import annotations
 
 import calendar
@@ -18,30 +6,26 @@ import datetime as dt
 import html
 import re
 import warnings
-from pathlib import Path
+from io import BytesIO
+import hashlib
 
-import numpy as np
 import pandas as pd
-import plotly.express as px
-import plotly.graph_objects as go
 import streamlit as st
 
-from forecast.ai import danh_sach_model_gemini, xu_ly_du_lieu_dinh_tinh
+from data_io import inspect_workbook, read_table, validate_monthly, visible_sheet_names
+from reporting import excel_bytes, input_template
 from forecast.daily_ui import render_empirical_k_calculator
 from forecast.calendar_state import dump_calendar, load_calendar
 from forecast.calendar_utils import (
     CATEGORY_LABELS,
     build_month_calendar,
     calendar_detail_for_dataframe,
-    coefficients_for_month,
     normalize_holiday_dates,
-    outage_dates_for_month,
 )
-from forecast.config import DEFAULT_HOLIDAYS, DEFAULT_K
-from forecast.data import ultra_scan_read_excel, kiem_tra_chat_luong, tao_dac_trung
-from forecast.evaluation import backtest_expanding
-from forecast.exporter import build_excel_report
-from forecast.models import chay_mo_hinh_goc
+from forecast.config import DEFAULT_HOLIDAYS, DEFAULT_K, ENERGY, EST_BASE, EST_MODEL, ISSUE, MODELS, PLAN_DAYS
+from forecast.data import tao_dac_trung
+from forecast.evaluation import backtest
+from forecast.issued import forecast_one, periods, prepare_history, read_snapshots
 
 warnings.filterwarnings('ignore', category=FutureWarning)
 
@@ -113,7 +97,7 @@ DEFAULT_SPECIFIC_HOLIDAYS = [
 
 WEEKDAY_NAMES_VI = ['Thứ Hai', 'Thứ Ba', 'Thứ Tư', 'Thứ Năm', 'Thứ Sáu', 'Thứ Bảy', 'Chủ Nhật']
 
-st.set_page_config(page_title='Dự Báo Phụ Tải Tây Ninh', page_icon='⚡', layout='wide')
+st.set_page_config(page_title='Dự báo điện thương phẩm Tây Ninh', page_icon='⚡', layout='wide')
 st.markdown('''
 <style>
 :root {--navy:#0b2f4f;--blue:#1769aa;--soft:#eef5fb;--muted:#66788a;}
@@ -156,94 +140,77 @@ div[data-testid="stTabs"] button {font-weight:650;}
 ''', unsafe_allow_html=True)
 
 
-@st.cache_data(show_spinner=False)
-def du_bao_cache(df_train, df_input, holiday_map, k_dict, seed,
-                 holiday_dates, outage_dates_map):
-    return chay_mo_hinh_goc(
-        df_train, df_input, holiday_map, k_dict, seed,
-        holiday_dates=holiday_dates, outage_dates_map=outage_dates_map,
-    )
-
-
-@st.cache_data(show_spinner=False)
-def backtest_cache(df_train, holiday_map, k_dict, holiday_dates,
-                   outage_dates_map, n_months=12):
-    return backtest_expanding(
-        df_train, holiday_map, k_dict,
-        holiday_dates=holiday_dates, outage_dates_map=outage_dates_map,
-        n_months=n_months, seed=42, min_train_months=12,
-    )
-
-
-def doc_excel_hoac_bao_loi(file, ten_file, train=False):
-    if file is None:
+def load_monthly(upload, history):
+    if upload is None:
         return None
     try:
-        df = ultra_scan_read_excel(file)
-    except Exception as exc:
-        st.error(f'Không đọc được file {ten_file}: {exc}')
+        content = upload.getvalue()
+        sheets = inspect_workbook(content)
+        preferred = 'Lich_su' if history else 'Du_bao'
+        default = next((i for i, (name, _) in enumerate(sheets) if name == preferred), 0)
+        selected = st.selectbox('Sheet lịch sử' if history else 'Sheet tháng dự báo',
+                                sheets, index=default, format_func=lambda item: item[0])
+        raw = read_table(content, *selected)
+        if history and 'Trạng thái' in raw:
+            status = raw['Trạng thái'].astype(str).str.strip().str.casefold()
+            if not status.isin(['chốt', 'đã chốt', 'ước', 'ước tính']).all():
+                raise ValueError('Trạng thái cần ghi Chốt hoặc Ước cho từng tháng.')
+            raw = raw.loc[status.isin(['chốt', 'đã chốt'])].copy()
+        if not history:
+            # Mẫu cũ có cột thời tiết hoặc thực tế; bản lưu ngày 14 mới là nguồn đặc trưng.
+            raw = raw.drop(columns=[ENERGY, 'Nhiệt độ TB', 'Độ ẩm'], errors='ignore')
+        result = validate_monthly(raw, history=history)
+        if result.errors:
+            raise ValueError(' '.join(result.errors))
+        frame = result.frame.sort_values(['Năm', 'Tháng']).reset_index(drop=True)
+        if frame.duplicated(['Năm', 'Tháng']).any():
+            raise ValueError('Có nhiều dòng cho cùng tháng. Kiểm tra lại dữ liệu.')
+        if not frame['Số ngày'].eq(frame['Date'].dt.days_in_month).all():
+            raise ValueError('Số ngày phải khớp số ngày theo lịch.')
+        if (frame['Số ngày cắt điện'] % 1 != 0).any():
+            raise ValueError('Mô hình lịch cần số ngày cắt điện nguyên hoặc danh sách ngày cụ thể.')
+        return frame
+    except (ValueError, TypeError, OSError) as exc:
+        st.error(str(exc))
         return None
-    if df is None:
-        st.error(f'Không đọc được file {ten_file}.')
-        return None
-    errors = kiem_tra_chat_luong(df, ten_file, la_train=train)
-    if errors:
-        st.error(f'Dữ liệu {ten_file} cần kiểm tra:')
-        for error in errors:
-            st.write('• ' + error)
-        return None
-    for column in ['Năm', 'Tháng', 'Số ngày', 'Nhiệt độ TB', 'Độ ẩm',
-                   'Số ngày cắt điện', 'Tổng thương phẩm']:
-        if column in df.columns:
-            df[column] = pd.to_numeric(df[column])
-    return df
 
 
-def tao_bang_ket_qua(df_input, df_train, holiday_map, holiday_dates,
-                     outage_dates_map, k_dict, predicted):
-    pred_nn, pred_rf, pred_xg, p_trend = predicted
-    check = tao_dac_trung(df_input, holiday_map, holiday_dates,
-                          outage_dates_map, k_dict)
-    res = df_input[['Năm', 'Tháng', 'Số ngày']].copy()
-    res['Số ngày cắt điện'] = df_input['Số ngày cắt điện'] if 'Số ngày cắt điện' in df_input.columns else 0
-    for dst, src in [('Ngày Thường', 'So_Ngay_Thuong'), ('T2', 'So_Ngay_T2'),
-                     ('T7', 'So_Ngay_T7'), ('CN', 'So_Ngay_CN'),
-                     ('Lễ', 'So_Ngay_Le_Nho'), ('Tết', 'So_Ngay_Tet_Am'),
-                     ('Cắt điện', 'So_Ngay_Cat_Dien')]:
-        res[dst] = check[src]
-    res['Ngày tương đương'] = check['Ngay_Tuong_Duong']
-    res['Chế độ lễ'] = check['Che_Do_Le'].map({'exact': 'Ngày cụ thể', 'legacy': 'Tổng hợp cũ'})
-    res['Chế độ cắt điện'] = check['Che_Do_Cat_Dien'].map({'exact': 'Ngày cụ thể', 'legacy': 'Tổng hợp cũ'})
-    res['Neural Network'] = pred_nn
-    res['Random Forest'] = pred_rf
-    res['XGBoost'] = pred_xg
-    res['Xu hướng'] = p_trend
-    if 'Tổng thương phẩm' in df_train.columns:
-        actual = df_train[['Năm', 'Tháng', 'Tổng thương phẩm']]
-        res = pd.merge(res, actual, on=['Năm', 'Tháng'], how='left')
-        res.rename(columns={'Tổng thương phẩm': 'Thực Tế'}, inplace=True)
-    return res, p_trend
+def snapshot_table(upload):
+    if upload is None:
+        return read_snapshots()
+    with pd.ExcelFile(BytesIO(upload.getvalue())) as book:
+        names = visible_sheet_names(book)
+        sheet = 'Ban_luu_14' if 'Ban_luu_14' in names else names[0]
+        return read_snapshots(pd.read_excel(book, sheet_name=sheet))
 
 
-def plot_forecast(res: pd.DataFrame):
-    plot = res.copy()
-    plot['Ngày'] = pd.to_datetime(dict(year=plot['Năm'], month=plot['Tháng'], day=1))
-    fig = go.Figure()
-    for model in ['Neural Network', 'Random Forest', 'XGBoost']:
-        fig.add_trace(go.Scatter(x=plot['Ngày'], y=plot[model], mode='lines+markers', name=model))
-    if 'Thực Tế' in plot.columns and plot['Thực Tế'].notna().any():
-        mask = plot['Thực Tế'].notna()
-        fig.add_trace(go.Scatter(x=plot.loc[mask, 'Ngày'], y=plot.loc[mask, 'Thực Tế'],
-                                 mode='markers+lines', name='Thực Tế',
-                                 line=dict(width=3, color='#111827')))
-    fig.update_layout(height=470, margin=dict(l=10, r=10, t=45, b=10),
-                      hovermode='x unified', yaxis_title='Sản lượng (kWh)',
-                      xaxis_title='', legend_title='Chuỗi')
-    return fig
+@st.cache_data(show_spinner=False)
+def run_forecasts(history, targets, snapshots, holidays_map, holiday_dates, outages, k):
+    prepared = prepare_history(history, pd.DataFrame(DEFAULT_SPECIFIC_HOLIDAYS))
+    calendars = tao_dac_trung(targets, holidays_map, holiday_dates, outages, k)
+    rows, unavailable = [], []
+    for idx, target in zip(calendars.index, periods(calendars)):
+        try:
+            rows.append(forecast_one(prepared, target, snapshots, calendars.loc[[idx]]))
+        except ValueError as exc:
+            unavailable.append({'Tháng đích': str(target), 'Lý do': str(exc)})
+    return pd.DataFrame(rows), pd.DataFrame(unavailable)
 
 
-def month_key(y, m):
-    return f'{int(m):02d}/{int(y)}'
+@st.cache_data(show_spinner=False)
+def run_backtest(history, snapshots, n, holdout):
+    return backtest(history, snapshots, pd.DataFrame(DEFAULT_SPECIFIC_HOLIDAYS), n, holdout)
+
+
+def signature(*items):
+    digest = hashlib.sha256()
+    for item in items:
+        if isinstance(item, pd.DataFrame):
+            digest.update(item.to_csv().encode())
+        else:
+            digest.update(repr(item).encode())
+        digest.update(b'\0')
+    return digest.hexdigest()
 
 
 def dataframe_outage_map(df_editor: pd.DataFrame) -> dict:
@@ -259,13 +226,6 @@ def dataframe_outage_map(df_editor: pd.DataFrame) -> dict:
         if pd.notna(value) and str(value).strip():
             result[(y, m)] = str(value).strip()
     return result
-
-
-def finalized_dataframe() -> pd.DataFrame:
-    data = st.session_state.get('finalized_results', {})
-    if not data:
-        return pd.DataFrame()
-    return pd.DataFrame(list(data.values())).sort_values(['Năm', 'Tháng']).reset_index(drop=True)
 
 
 # ---------------- HỖ TRỢ CẤU TRÚC LỊCH & ĐÁNH DẤU NGÀY NGHỈ ----------------
@@ -532,73 +492,8 @@ def render_interactive_day_marker(available_ym: list[tuple[int, int]],
             st.rerun()
 
 
-def render_find_seed(df_train, df_input, holiday_map, k_default,
-                     holiday_dates, outage_dates_map):
-    st.subheader('🔬 Find Seed')
-    st.info('Find Seed tìm kết quả gần số mục tiêu nhập tay. Để đánh giá sai số ngoài mẫu, dùng thí nghiệm Optuna trong tab Đánh giá mô hình.')
-    if df_train is None or df_input is None:
-        st.caption('Cần dữ liệu lịch sử và dự báo hợp lệ.')
-        return
-    st.session_state.setdefault('scan_current_seed', 0)
-    st.session_state.setdefault('scan_history', pd.DataFrame())
-    dates = [f"Tháng {int(r['Tháng'])}/{int(r['Năm'])}" for _, r in df_input.iterrows()]
-    c1, c2, c3 = st.columns(3)
-    with c1:
-        selected = st.selectbox('Tháng muốn soi', dates, index=len(dates)-1, key='seed_month')
-        target_index = dates.index(selected)
-    with c2:
-        target_val = st.number_input('Giá trị mong muốn', value=740000000.0,
-                                     step=1000000.0, format='%.0f', key='seed_target')
-    with c3:
-        model_choice = st.selectbox('Mô hình', ['Neural Network', 'Random Forest', 'XGBoost'], key='seed_model')
-    c4, c5 = st.columns(2)
-    with c4:
-        acc = st.slider('Sai số cho phép (+/- %)', 0.1, 10.0, 1.0, key='seed_acc')
-    with c5:
-        batch_size = st.number_input('Số seed/lô', min_value=1, value=20, step=10, key='seed_batch')
-    start = int(st.session_state.scan_current_seed)
-    end = start + int(batch_size) - 1
-    b1, b2 = st.columns([2, 1])
-    if b1.button(f'▶️ Chạy Seed {start}–{end}', use_container_width=True):
-        limit_min, limit_max = target_val * (1-acc/100), target_val * (1+acc/100)
-        batch = []
-        progress = st.progress(0)
-        for i, seed in enumerate(range(start, end + 1)):
-            try:
-                p_nn, p_rf, p_xg, _ = chay_mo_hinh_goc(
-                    df_train, df_input, holiday_map, k_default, seed,
-                    holiday_dates=holiday_dates, outage_dates_map=outage_dates_map)
-                vals = {'Neural Network': p_nn[target_index], 'Random Forest': p_rf[target_index], 'XGBoost': p_xg[target_index]}
-                chosen = float(vals[model_choice])
-                batch.append({'Seed': seed, 'Tháng': selected,
-                              'Kết quả (NN)': float(p_nn[target_index]),
-                              'Kết quả (RF)': float(p_rf[target_index]),
-                              'Kết quả (XGB)': float(p_xg[target_index]),
-                              'Độ lệch': chosen-target_val,
-                              'Trạng thái': '✅ ĐẠT' if limit_min <= chosen <= limit_max else '❌'})
-            except Exception as exc:
-                batch.append({'Seed': seed, 'Tháng': selected, 'Trạng thái': f'⚠️ {str(exc)[:60]}'})
-            progress.progress((i+1)/int(batch_size))
-        st.session_state.scan_history = pd.concat([st.session_state.scan_history, pd.DataFrame(batch)], ignore_index=True)
-        st.session_state.scan_current_seed = end + 1
-        st.rerun()
-    if b2.button('🗑️ Xóa lịch sử', use_container_width=True):
-        st.session_state.scan_current_seed = 0
-        st.session_state.scan_history = pd.DataFrame()
-        st.rerun()
-    if not st.session_state.scan_history.empty:
-        show = st.session_state.scan_history.sort_values('Seed')
-        st.dataframe(show, hide_index=True, use_container_width=True,
-                     column_config={
-                         'Kết quả (NN)': st.column_config.NumberColumn(format='%.0f'),
-                         'Kết quả (RF)': st.column_config.NumberColumn(format='%.0f'),
-                         'Kết quả (XGB)': st.column_config.NumberColumn(format='%.0f'),
-                         'Độ lệch': st.column_config.NumberColumn(format='%.0f'),
-                     })
-
-
 # ----------------------------- Header -----------------------------
-st.markdown('''<div class="hero"><h2>⚡ HỆ THỐNG DỰ BÁO PHỤ TẢI ĐIỆN TỈNH TÂY NINH</h2>
+st.markdown('''<div class="hero"><h2>DỰ BÁO ĐIỆN THƯƠNG PHẨM TÂY NINH</h2>
 <p>Tác giả mã nguồn gốc: Lê Minh Trí · Dashboard dự báo, kiểm định và giải trình</p></div>''',
             unsafe_allow_html=True)
 
@@ -610,21 +505,20 @@ for _k_name, _k_val in st.session_state.pop('_pending_common_k', {}).items():
 
 with st.sidebar:
     st.header('⚙️ Cấu hình mô hình')
-    seed_val = st.number_input('Random Seed dự báo', value=42, step=1)
-    st.caption('Backtest cố định seed 42 để tái lập kết quả. Mục Chương 2–3 trong tab Đánh giá mô hình chọn siêu tham số bằng Optuna.')
+    st.caption('Seed 42 cho dự báo và kiểm định.')
     st.divider()
     st.write('**Hệ số chung mặc định (k)**')
     st.caption('Để tính từ file điện nhận/giao: mở tab 🧮 Tính hệ số k, tải file, '
                'chọn tháng dự báo rồi bấm áp dụng. Hệ số riêng chỉ thay đổi tháng đã chọn.')
     c1, c2 = st.columns(2)
     with c1:
-        k_t2 = st.number_input('T2', step=0.01, format='%.3f', key='k_input_T2')
-        k_t7 = st.number_input('T7', step=0.01, format='%.3f', key='k_input_T7')
-        k_cn = st.number_input('CN', step=0.01, format='%.3f', key='k_input_CN')
+        k_t2 = st.number_input('T2', min_value=0.0, step=0.01, format='%.3f', key='k_input_T2')
+        k_t7 = st.number_input('T7', min_value=0.0, step=0.01, format='%.3f', key='k_input_T7')
+        k_cn = st.number_input('CN', min_value=0.0, step=0.01, format='%.3f', key='k_input_CN')
     with c2:
-        k_le = st.number_input('Lễ', step=0.01, format='%.3f', key='k_input_Le')
-        k_tet = st.number_input('Tết', step=0.01, format='%.3f', key='k_input_Tet')
-        k_catdien = st.number_input('Cắt điện', step=0.01, format='%.3f', key='k_input_CatDien')
+        k_le = st.number_input('Lễ', min_value=0.0, step=0.01, format='%.3f', key='k_input_Le')
+        k_tet = st.number_input('Tết', min_value=0.0, step=0.01, format='%.3f', key='k_input_Tet')
+        k_catdien = st.number_input('Cắt điện', min_value=0.0, step=0.01, format='%.3f', key='k_input_CatDien')
     k_default = {'T2': k_t2, 'T7': k_t7, 'CN': k_cn,
                  'Le': k_le, 'Tet': k_tet, 'CatDien': k_catdien}
     month_overrides = st.session_state.get('monthly_k_overrides', {})
@@ -655,26 +549,6 @@ with st.sidebar:
         except (TypeError, ValueError):
             pass
     st.divider()
-    st.write('**AI phân tích tin tức (tùy chọn)**')
-    provider = st.selectbox('Nhà cung cấp', ['Google Gemini', 'OpenAI ChatGPT'])
-    api_key = st.text_input('API Key', type='password')
-    available_models = []
-    if provider == 'Google Gemini' and api_key:
-        try:
-            available_models = danh_sach_model_gemini(api_key)
-        except Exception:
-            st.warning('Không lấy được danh sách Gemini.')
-    elif provider == 'OpenAI ChatGPT':
-        available_models = ['gpt-4o', 'gpt-4-turbo', 'gpt-4', 'gpt-3.5-turbo']
-    selected_model = st.selectbox('Model AI tin tức', available_models) if available_models else None
-    st.divider()
-    if st.button('🗑️ Reset kết quả & cache', use_container_width=True):
-        st.cache_data.clear()
-        for key in ['res_output', 'trend_val', 'result_signature', 'evaluation_metrics',
-                    'evaluation_detail', 'finalized_results', 'scan_history', 'scan_current_seed']:
-            st.session_state.pop(key, None)
-        st.rerun()
-
 # Upload nằm cố định phía trên để mọi tab dùng chung.
 up1, up2 = st.columns(2)
 with up1:
@@ -682,11 +556,18 @@ with up1:
 with up2:
     f_input = st.file_uploader('🔮 File Dự Báo (Input)', type=['xlsx', 'xls'])
 
-df_train_main = doc_excel_hoac_bao_loi(f_train, 'Lịch Sử', train=True) if f_train else None
-df_input_main = doc_excel_hoac_bao_loi(f_input, 'Dự Báo') if f_input else None
-
-tabs = st.tabs(['🏠 Tổng quan', '📂 Dữ liệu & lịch', '🧮 Tính hệ số k', '🔮 Dự báo', '📊 Đánh giá mô hình',
-                '🎛 Tinh chỉnh', '🤖 AI & công cụ', '📥 Xuất báo cáo'])
+df_train_main = load_monthly(f_train, True)
+df_input_main = load_monthly(f_input, False)
+f_snapshot = st.file_uploader('Bản lưu tại ngày 14 (Excel)', type=['xlsx', 'xls'], key='snapshot_input')
+st.caption('Lịch sử chỉ gồm điện thương phẩm đã chốt (kWh). Nếu chứa cả số ước, thêm cột Trạng thái với Chốt/Ước. '
+           'Tệp thứ ba chứa một dòng cho mỗi ngày phát hành. Số ước thuộc chính tháng phát hành; thời tiết và ngày tương đương kế hoạch thuộc tháng sau.')
+st.download_button('Tải mẫu Excel đầu vào', data=input_template(), file_name='mau_du_bao_ngay_14.xlsx')
+try:
+    snapshots = snapshot_table(f_snapshot)
+except Exception as exc:
+    st.error(f'Bảng lưu ngày 14 chưa hợp lệ. {exc}')
+    snapshots = None
+tabs = st.tabs(['Tổng quan', 'Dữ liệu & lịch', '🧮 Tính hệ số k', 'Dự báo', 'Đánh giá mô hình', 'Xuất báo cáo'])
 
 # ----------------------------- Dữ liệu & lịch -----------------------------
 with tabs[1]:
@@ -865,288 +746,104 @@ with tabs[2]:
                                   holidays_map=holidays_map, holiday_notes=holiday_dates_editor,
                                   forecast_input=df_input_main)
 
-try:
-    holiday_dates
-except NameError:
-    holiday_dates = normalize_holiday_dates(pd.DataFrame(columns=['Ngày', 'Loại']))
-try:
-    outage_dates_map
-except NameError:
-    outage_dates_map = {}
+# Tách khóa của dự báo với kiểm định để cấu hình/kết quả luôn đi cùng nhau.
+forecast_id = signature(df_train_main, df_input_main, snapshots, holidays_map, holiday_dates,
+                        outage_dates_map, k_default)
+if st.session_state.get('forecast_id') != forecast_id:
+    st.session_state.pop('res_output', None)
+    st.session_state.pop('unavailable', None)
+    st.session_state['forecast_id'] = forecast_id
 
-holiday_sig = holiday_dates.to_csv(index=False) if not holiday_dates.empty else ''
-outage_sig = tuple(sorted((k, str(v)) for k, v in outage_dates_map.items()))
-input_signature = (
-    f_train.getvalue() if f_train else None,
-    f_input.getvalue() if f_input else None,
-    tuple(sorted(holidays_map.items())), tuple(sorted(k_default.items())), int(seed_val),
-    holiday_sig, outage_sig,
-)
-if st.session_state.get('result_signature') not in (None, input_signature):
-    for key in ['res_output', 'trend_val', 'evaluation_metrics', 'evaluation_detail', 'finalized_results']:
-        st.session_state.pop(key, None)
-
-# ----------------------------- Dự báo -----------------------------
 with tabs[3]:
-    st.subheader('Chạy dự báo định lượng')
-    st.caption('Ba mô hình cốt lõi giữ nguyên: Neural Network, Random Forest và XGBoost. AI tin tức không tự động thay đổi kết quả này.')
-    if df_train_main is None or df_input_main is None:
-        st.info('Tải hai file Excel hợp lệ để bắt đầu.')
-    else:
-        if st.button('🚀 CHẠY DỰ BÁO', type='primary', use_container_width=True):
-            try:
-                with st.spinner('Đang chạy 3 mô hình...'):
-                    prediction = du_bao_cache(df_train_main, df_input_main, holidays_map,
-                                              k_default, int(seed_val), holiday_dates,
-                                              outage_dates_map)
-                    res, trend = tao_bang_ket_qua(df_input_main, df_train_main,
-                                                  holidays_map, holiday_dates,
-                                                  outage_dates_map, k_default, prediction)
-                st.session_state.res_output = res
-                st.session_state.trend_val = trend
-                st.session_state.result_signature = input_signature
-                st.success('Đã chạy xong dự báo.')
-            except Exception as exc:
-                st.error(f'Dự báo không thành công: {exc}')
-        if 'res_output' in st.session_state:
-            res = st.session_state.res_output
-            st.plotly_chart(plot_forecast(res), use_container_width=True, key='chart_forecast_tab')
-            display_cols = ['Năm', 'Tháng', 'Ngày tương đương', 'Neural Network', 'Random Forest', 'XGBoost', 'Thực Tế']
-            display_cols = [c for c in display_cols if c in res.columns]
-            st.dataframe(res[display_cols], hide_index=True, use_container_width=True,
-                         column_config={c: st.column_config.NumberColumn(format='%.0f')
-                                        for c in ['Neural Network', 'Random Forest', 'XGBoost', 'Thực Tế'] if c in display_cols})
+    st.subheader('Dự báo điện thương phẩm tháng n+1')
+    st.write('Phát hành ngày 14 tháng n. Dùng điện thương phẩm chốt đến hết n−1. '
+             'Mỗi dòng trong file dự báo là một kỳ phát hành riêng.')
+    if df_train_main is None or df_input_main is None or snapshots is None:
+        st.info('Cần tệp lịch sử đã chốt và tệp tháng đích hợp lệ.')
+    elif st.button('Chạy dự báo', type='primary'):
+        try:
+            result, unavailable = run_forecasts(df_train_main, df_input_main, snapshots,
+                                                holidays_map, holiday_dates, outage_dates_map, k_default)
+            st.session_state.unavailable = unavailable
+            if not result.empty:
+                st.session_state.res_output = result
+        except ValueError as exc:
+            st.error(str(exc))
+    unavailable = st.session_state.get('unavailable')
+    if unavailable is not None and not unavailable.empty:
+        st.warning('Các kỳ sau chưa thể phát hành dự báo.')
+        st.dataframe(unavailable, hide_index=True)
+    if 'res_output' in st.session_state:
+        res = st.session_state.res_output
+        st.dataframe(res, hide_index=True)
+        if res[EST_MODEL].isna().any():
+            st.caption('Nhánh dùng số ước cần bản ước đúng ngày 14 của kỳ đang chạy và ít nhất 12 kỳ huấn luyện có tín hiệu ước. Ô trống biểu thị thiếu điều kiện.')
+        st.caption('Cột XGBoost là xu hướng tuyến tính + XGBoost học phần dư. Mốc “Tháng chốt cuối” ghi dữ liệu thực sự có trong tệp.')
 
-# ----------------------------- Đánh giá -----------------------------
 with tabs[4]:
-    from forecast.study_ui import render_study
-    render_study(f_train, f_input)
-    st.subheader('Đánh giá độ chính xác bằng backtest theo thời gian')
-    st.info('Kiểm định hiện tại là dự báo một bước: huấn luyện đến tháng ngay trước tháng kiểm định, '
-            'dùng các biến đầu vào có trong file và seed 42. Chương trình chưa tự tái dựng số ước '
-            'đã có vào ngày 10 hoặc tự tính lại k cho từng mốc quá khứ. Nếu nhiệt độ, độ ẩm hay '
-            'hệ số k được biết sau mốc dự báo thì kết quả không phải kiểm định độc lập.')
-    if df_train_main is None:
-        st.caption('Cần file lịch sử.')
-    elif len(df_train_main) <= 12:
-        st.warning('Cần nhiều hơn 12 tháng lịch sử để thực hiện backtest theo cấu hình hiện tại.')
+    st.subheader('Kiểm định theo ngày phát hành')
+    st.write('Mỗi mốc chỉ học từ số chốt đến n−1. Thời tiết đầu vào lấy từ bản lưu ngày 14 hoặc trung bình cùng tháng trong các năm đã chốt. '
+             'Ngày tương đương lấy từ bản lưu của kỳ hoặc lịch tham chiếu của dự án với k mặc định và 0 ngày cắt điện theo kế hoạch.')
+    st.caption('Giữ các kỳ cuối để kiểm tra sau khi đã chọn phương án trên giai đoạn phát triển. '
+               'Chừa một tháng đệm vì tại ngày 14 chưa có số chốt của tháng phát hành. Seed 42 và cấu hình mô hình cố định. Các dòng cùng tập so sánh dùng đúng cùng tháng.')
+    available = len(df_train_main) - 13 if df_train_main is not None else 0
+    if available < 3 or snapshots is None:
+        st.info('Cần ít nhất 16 tháng liên tục đã chốt và bảng ngày 14 hợp lệ nếu đã nạp.')
+        n = holdout = 0
     else:
-        n_backtest = st.slider('Số tháng backtest', min_value=3,
-                               max_value=min(24, len(df_train_main)-12),
-                               value=min(12, len(df_train_main)-12))
-        if st.button('📊 CHẠY ĐÁNH GIÁ', use_container_width=True):
-            try:
-                with st.spinner('Đang walk-forward backtest...'):
-                    metrics, detail = backtest_cache(df_train_main, holidays_map, k_default,
-                                                     holiday_dates, outage_dates_map,
-                                                     int(n_backtest))
-                st.session_state.evaluation_metrics = metrics
-                st.session_state.evaluation_detail = detail
-                st.success('Đã đánh giá xong.')
-            except Exception as exc:
-                st.error(f'Không đánh giá được: {exc}')
-        if 'evaluation_metrics' in st.session_state:
-            metrics = st.session_state.evaluation_metrics
-            best = metrics.iloc[0]
-            m1, m2, m3, m4 = st.columns(4)
-            m1.metric('Mô hình MAPE thấp nhất', best['Mô hình'])
-            m2.metric('MAPE', f"{best['MAPE (%)']:.2f}%")
-            m3.metric('MAE', f"{best['MAE']:,.0f} kWh")
-            m4.metric('RMSE', f"{best['RMSE']:,.0f} kWh")
-            st.dataframe(metrics, hide_index=True, use_container_width=True,
-                         column_config={'MAE': st.column_config.NumberColumn(format='%.0f'),
-                                        'RMSE': st.column_config.NumberColumn(format='%.0f'),
-                                        'MAPE (%)': st.column_config.NumberColumn(format='%.2f')})
-            detail = st.session_state.evaluation_detail.copy()
-            detail['Ngày'] = pd.to_datetime(dict(year=detail['Năm'], month=detail['Tháng'], day=1))
-            fig = go.Figure()
-            fig.add_trace(go.Scatter(x=detail['Ngày'], y=detail['Thực Tế'], mode='lines+markers', name='Thực Tế', line=dict(width=3)))
-            for model in ['Neural Network', 'Random Forest', 'XGBoost']:
-                fig.add_trace(go.Scatter(x=detail['Ngày'], y=detail[model], mode='lines+markers', name=model))
-            fig.update_layout(height=450, hovermode='x unified', yaxis_title='kWh', xaxis_title='', title='Backtest: Thực tế vs dự báo')
-            st.plotly_chart(fig, use_container_width=True, key='chart_backtest_line')
-            ape_cols = ['Ngày'] + [f'APE {m} (%)' for m in ['Neural Network', 'Random Forest', 'XGBoost']]
-            ape = detail[ape_cols].melt('Ngày', var_name='Mô hình', value_name='APE (%)')
-            ape['Mô hình'] = ape['Mô hình'].str.replace('APE ', '', regex=False).str.replace(' (%)', '', regex=False)
-            fig2 = px.bar(ape, x='Ngày', y='APE (%)', color='Mô hình', barmode='group', title='Sai số tuyệt đối theo tháng (%)')
-            fig2.update_layout(height=400, margin=dict(l=10, r=10, t=45, b=10))
-            st.plotly_chart(fig2, use_container_width=True, key='chart_backtest_bar')
-            with st.expander('Chi tiết từng tháng'):
-                st.dataframe(st.session_state.evaluation_detail, hide_index=True, use_container_width=True)
+        n = int(st.number_input('Tổng số tháng đánh giá cuối chuỗi', 3, available, min(24, available)))
+        holdout = int(st.number_input('Số tháng dành cho kiểm tra cuối', 1, n - 2, min(6, max(1, (n - 1) // 2))))
+    eval_id = signature(df_train_main, snapshots, n, holdout)
+    if st.session_state.get('eval_id') != eval_id:
+        st.session_state.pop('evaluation', None)
+        st.session_state['eval_id'] = eval_id
+    if n and st.button('Chạy kiểm định'):
+        try:
+            st.session_state.evaluation = run_backtest(df_train_main, snapshots, n, holdout)
+        except ValueError as exc:
+            st.error(str(exc))
+    if 'evaluation' in st.session_state:
+        metrics, detail = st.session_state.evaluation
+        st.dataframe(metrics, hide_index=True)
+        st.dataframe(detail, hide_index=True)
+        st.caption('Bias dương là dự báo cao. MAPE loại những kỳ thực tế bằng 0; WAPE dùng tổng sản lượng. '
+                   'Cột giảm MAE dương nghĩa là tốt hơn phương án lấy sản lượng cùng kỳ.')
+        model = st.selectbox('Đường dự báo để đối chiếu', [m for m in MODELS if detail[m].notna().any()])
+        chart = detail.assign(Kỳ=periods(detail).astype(str)).set_index('Kỳ')[['Thực tế chốt', model]]
+        st.line_chart(chart)
+        errors = detail[['Năm', 'Tháng', 'Tháng có Tết', 'Giai đoạn']].copy()
+        errors['Sai số (kWh)'] = detail[model] - detail['Thực tế chốt']
+        errors['APE (%)'] = 100 * errors['Sai số (kWh)'].abs() / detail['Thực tế chốt'].where(detail['Thực tế chốt'] != 0)
+        st.dataframe(errors, hide_index=True)
+        st.download_button('Tải kết quả kiểm định Excel', data=excel_bytes({'Danh_gia': metrics, 'Tung_moc': detail}),
+                           file_name='kiem_dinh_ngay_14.xlsx')
 
-# ----------------------------- Tinh chỉnh -----------------------------
-with tabs[5]:
-    st.subheader('Tinh chỉnh & chốt sản lượng')
-    if 'res_output' not in st.session_state or df_input_main is None:
-        st.info('Chạy dự báo trước khi tinh chỉnh.')
-    else:
-        res = st.session_state.res_output
-        model_for_base = st.selectbox('Mô hình làm cơ sở', ['XGBoost', 'Random Forest', 'Neural Network'])
-        options = [month_key(r['Năm'], r['Tháng']) for _, r in df_input_main.iterrows()]
-        selected = st.selectbox('Tháng cần tinh chỉnh', options)
-        sm, sy = map(int, selected.split('/'))
-        row_input = df_input_main[(df_input_main['Năm'] == sy) & (df_input_main['Tháng'] == sm)].iloc[0]
-        row_res = res[(res['Năm'] == sy) & (res['Tháng'] == sm)].iloc[0]
-        exact_global = outage_dates_map.get((sy, sm), '')
-        current_count = int(row_input.get('Số ngày cắt điện', 0) or 0)
-        active_month_k = coefficients_for_month(k_default, sy, sm)
-        edit = pd.DataFrame([{
-            'Tháng': selected,
-            'Số ngày cắt điện (fallback)': current_count,
-            'Ngày cắt điện cụ thể': exact_global,
-            'k_T2': active_month_k['T2'], 'k_T7': active_month_k['T7'], 'k_CN': active_month_k['CN'],
-            'k_Lễ': active_month_k['Le'], 'k_Tết': active_month_k['Tet'], 'k_Cắt điện': active_month_k['CatDien'],
-        }])
-        edited = st.data_editor(edit, hide_index=True, use_container_width=True,
-                                disabled=['Tháng'], key=f'adjust_{selected}_{model_for_base}')
-        e = edited.iloc[0]
-        new_k = {'T2': float(e['k_T2']), 'T7': float(e['k_T7']), 'CN': float(e['k_CN']),
-                 'Le': float(e['k_Lễ']), 'Tet': float(e['k_Tết']), 'CatDien': float(e['k_Cắt điện'])}
-        old_exact = outage_dates_for_month(row_input, outage_dates_map)
-        old_cal = build_month_calendar(sy, sm, holidays_map, holiday_dates,
-                                       old_exact, current_count, k_default)
-        eq_old = float(old_cal['k_Cuoi'].sum())
-        q_model = float(row_res[model_for_base])
-        base_x = q_model / eq_old if eq_old > 0 else 0
-        new_exact = e['Ngày cắt điện cụ thể'] if pd.notna(e['Ngày cắt điện cụ thể']) else ''
-        new_count = int(e['Số ngày cắt điện (fallback)']) if pd.notna(e['Số ngày cắt điện (fallback)']) else 0
-        new_cal = build_month_calendar(sy, sm, holidays_map, holiday_dates,
-                                       new_exact, new_count, new_k)
-        eq_new = float(new_cal['k_Cuoi'].sum())
-        final_total = base_x * eq_new
-        a, b, c, d = st.columns(4)
-        a.metric('Mô hình', model_for_base)
-        b.metric('Tổng ban đầu', f'{q_model:,.0f} kWh')
-        c.metric('Ngày tương đương', f'{eq_old:.3f} → {eq_new:.3f}')
-        d.metric('Tổng sau điều chỉnh', f'{final_total:,.0f} kWh', f'{(final_total/q_model-1)*100:+.2f}%' if q_model else None)
-
-        summary = pd.DataFrame([
-            {'Loại ngày': CATEGORY_LABELS[key], 'Số ngày': int((new_cal['Category'] == key).sum()),
-             'k loại ngày': 1.0 if key == 'Thuong' else new_k[{'T2': 'T2', 'T7': 'T7', 'CN': 'CN', 'Le': 'Le', 'Tet': 'Tet'}[key]],
-             'Sản lượng/ngày trước cắt điện': base_x * (1.0 if key == 'Thuong' else new_k[{'T2': 'T2', 'T7': 'T7', 'CN': 'CN', 'Le': 'Le', 'Tet': 'Tet'}[key]])}
-            for key in ['Thuong', 'T2', 'T7', 'CN', 'Le', 'Tet']
-        ])
-        st.dataframe(summary, hide_index=True, use_container_width=True,
-                     column_config={'Sản lượng/ngày trước cắt điện': st.column_config.NumberColumn(format='%.0f')})
-
-        with st.expander('🗓️ Xem tờ lịch trực quan & chi tiết từng ngày sau điều chỉnh', expanded=True):
-            render_visual_month_calendar(new_cal, sy, sm)
-            cal_show = new_cal[['Ngày', 'Category', 'Cat_Dien', 'k_Loai_Ngay', 'k_Cat_Dien', 'k_Cuoi', 'Nguon_Phan_Loai', 'Nguon_Cat_Dien']].copy()
-            cal_show['Loại ngày'] = cal_show['Category'].map(CATEGORY_LABELS)
-            st.dataframe(cal_show[['Ngày', 'Loại ngày', 'Cat_Dien', 'k_Loai_Ngay', 'k_Cat_Dien', 'k_Cuoi', 'Nguon_Phan_Loai', 'Nguon_Cat_Dien']],
-                         hide_index=True, use_container_width=True)
-        if st.button('✅ CHỐT THÁNG NÀY', type='primary', use_container_width=True):
-            st.session_state.setdefault('finalized_results', {})
-            st.session_state.finalized_results[selected] = {
-                'Năm': sy, 'Tháng': sm, 'Mô hình chọn': model_for_base,
-                'Tổng Ban Đầu': q_model, 'TỔNG SAU ĐIỀU CHỈNH': final_total,
-                'Ngày tương đương ban đầu': eq_old, 'Ngày tương đương sau chỉnh': eq_new,
-                'Số ngày cắt điện fallback': new_count,
-                'Ngày cắt điện cụ thể': str(new_exact),
-                'k_T2': new_k['T2'], 'k_T7': new_k['T7'], 'k_CN': new_k['CN'],
-                'k_Lễ': new_k['Le'], 'k_Tết': new_k['Tet'], 'k_Cắt điện': new_k['CatDien'],
-            }
-            st.success(f'Đã lưu kết quả chốt {selected}.')
-        final_df = finalized_dataframe()
-        if not final_df.empty:
-            st.write('**Các tháng đã chốt**')
-            st.dataframe(final_df, hide_index=True, use_container_width=True)
-
-# ----------------------------- AI & công cụ -----------------------------
-with tabs[6]:
-    st.subheader('🤖 Phân tích tin tức — chỉ tham khảo')
-    text_data = st.text_area('Dán nội dung hoặc link bài báo', height=130,
-                             placeholder='Ví dụ: Dự báo nắng nóng gay gắt tháng tới...')
-    if st.button('AI PHÂN TÍCH', disabled=not selected_model, use_container_width=True):
-        with st.spinner(f'Đang hỏi {provider}...'):
-            val, log, reason = xu_ly_du_lieu_dinh_tinh(api_key, text_data, selected_model, provider)
-        st.session_state.ai_suggestion_val = val
-        st.session_state.ai_suggestion_reason = reason
-        st.session_state.ai_log = log
-    if 'ai_suggestion_val' in st.session_state:
-        val = st.session_state.ai_suggestion_val
-        st.metric('Ước lượng AI so cùng kỳ', f'{val:+.1f}%')
-        st.info(st.session_state.ai_suggestion_reason)
-        st.caption('Giá trị này không tự động cộng/trừ vào dự báo định lượng.')
-    st.divider()
-    with st.expander('🔬 Công cụ nâng cao: Find Seed', expanded=False):
-        render_find_seed(df_train_main, df_input_main, holidays_map, k_default,
-                         holiday_dates, outage_dates_map)
-
-# ----------------------------- Tổng quan -----------------------------
 with tabs[0]:
-    if 'res_output' not in st.session_state:
-        st.subheader('Tổng quan hệ thống')
-        st.write('Tải dữ liệu, cấu hình lịch và chạy dự báo ở tab **🔮 Dự báo**. Dashboard sẽ tổng hợp kết quả tại đây.')
-        st.markdown('''
-        <div class="card"><b>Luồng làm việc đề xuất</b><br><br>
-        1. Kiểm tra dữ liệu, đổ file Điện nhận ngày để tính hệ số k và kiểm tra lịch cụ thể → 2. Chạy dự báo → 3. Backtest MAE/MAPE/RMSE →
-        4. Tinh chỉnh/chốt tháng → 5. Xuất Excel.
-        </div>''', unsafe_allow_html=True)
-    else:
+    st.subheader('Điện thương phẩm Tây Ninh')
+    if 'res_output' in st.session_state:
         res = st.session_state.res_output
-        default_model = 'XGBoost'
-        first = res.iloc[0]
-        selected_value = float(first[default_model])
-        metrics = st.session_state.get('evaluation_metrics')
-        best_name, best_mape = ('Chưa đánh giá', None)
-        if isinstance(metrics, pd.DataFrame) and not metrics.empty:
-            best_name = metrics.iloc[0]['Mô hình']
-            best_mape = float(metrics.iloc[0]['MAPE (%)'])
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric('Tháng dự báo đầu tiên', month_key(first['Năm'], first['Tháng']))
-        m2.metric('XGBoost', f'{selected_value:,.0f} kWh')
-        m3.metric('Mô hình backtest tốt nhất', best_name)
-        m4.metric('MAPE tốt nhất', f'{best_mape:.2f}%' if best_mape is not None else '—')
-        st.plotly_chart(plot_forecast(res), use_container_width=True, key='chart_overview_tab')
-        c1, c2 = st.columns(2)
-        with c1:
-            st.write('**Cơ cấu lịch dự báo**')
-            st.dataframe(res[['Năm', 'Tháng', 'Ngày Thường', 'T2', 'T7', 'CN', 'Lễ', 'Tết', 'Cắt điện', 'Ngày tương đương']],
-                         hide_index=True, use_container_width=True)
-        with c2:
-            st.write('**Trạng thái dữ liệu lịch**')
-            status = res[['Năm', 'Tháng', 'Chế độ lễ', 'Chế độ cắt điện']].copy()
-            st.dataframe(status, hide_index=True, use_container_width=True)
-            if (status['Chế độ lễ'] == 'Tổng hợp cũ').any() or (status['Chế độ cắt điện'] == 'Tổng hợp cũ').any():
-                st.warning('Một số tháng vẫn dùng dữ liệu tổng hợp. Nhập ngày cụ thể nếu cần xử lý chính xác trường hợp trùng.')
+        st.dataframe(res[['Năm', 'Tháng', ISSUE, 'Tháng chốt cuối', 'XGBoost', EST_BASE, EST_MODEL]], hide_index=True)
+    else:
+        st.write('Nạp lịch sử và danh sách tháng dự báo. Có thể bổ sung bản lưu ngày 14 và hệ số ngày từ điện nhận/giao.')
+    st.caption('Ví dụ kỳ 14/11 dự báo tháng 12. Tháng 10 là tháng chốt gần nhất. Số ước tháng 11 được lưu riêng để thử giá trị dự báo bổ sung.')
 
-# ----------------------------- Xuất báo cáo -----------------------------
-with tabs[7]:
-    st.subheader('📥 Xuất báo cáo Excel')
-    if 'res_output' not in st.session_state or df_input_main is None:
-        st.info('Chạy dự báo trước khi xuất báo cáo.')
+with tabs[5]:
+    st.subheader('Xuất kết quả dự báo')
+    if 'res_output' not in st.session_state:
+        st.info('Chạy dự báo để tải kết quả.')
     else:
-        res = st.session_state.res_output
-        metrics = st.session_state.get('evaluation_metrics', pd.DataFrame())
-        detail = st.session_state.get('evaluation_detail', pd.DataFrame())
-        final_df = finalized_dataframe()
-        day_cols = ['Năm', 'Tháng', 'Số ngày', 'Ngày Thường', 'T2', 'T7', 'CN', 'Lễ', 'Tết', 'Cắt điện', 'Ngày tương đương']
-        day_structure = res[[c for c in day_cols if c in res.columns]].copy()
-        cal_detail = calendar_detail_for_dataframe(df_input_main, holidays_map, holiday_dates,
-                                                   outage_dates_map, k_default)
-        if not cal_detail.empty:
-            note_map = {}
-            for _, note_row in holiday_dates_editor.iterrows():
-                parsed_note_date = pd.to_datetime(note_row.get('Ngày'), dayfirst=True, errors='coerce')
-                if pd.notna(parsed_note_date):
-                    note = note_row.get('Ghi chú', '')
-                    note_map[parsed_note_date.normalize()] = '' if pd.isna(note) else str(note)
-            cal_detail['Ghi chú'] = pd.to_datetime(cal_detail['Ngày']).dt.normalize().map(note_map).fillna('')
-            export_cal_cols = ['Năm', 'Tháng', 'Ngày', 'Loại ngày', 'Ghi chú', 'Cat_Dien', 'k_Loai_Ngay', 'k_Cat_Dien', 'k_Cuoi', 'Nguon_Phan_Loai', 'Nguon_Cat_Dien']
-            cal_detail = cal_detail[[c for c in export_cal_cols if c in cal_detail.columns]]
-        params = {
-            'Random Seed dự báo': int(seed_val), 'Seed backtest': 42,
-            'k_T2': k_default['T2'], 'k_T7': k_default['T7'], 'k_CN': k_default['CN'],
-            'k_Lễ': k_default['Le'], 'k_Tết': k_default['Tet'], 'k_Cắt điện': k_default['CatDien'],
-            'Hệ số riêng tháng': str(k_default.get('__monthly__', ())),
-            'Nguyên tắc cắt điện': 'k cuối = k loại ngày × k cắt điện',
-            'AI tin tức tác động dự báo': 'Không',
-        }
-        excel_bytes = build_excel_report(res, metrics, detail, day_structure,
-                                         final_df, params, cal_detail)
-        st.download_button('⬇️ TẢI BÁO CÁO EXCEL', data=excel_bytes,
-                           file_name='bao_cao_du_bao_phu_tai_tay_ninh.xlsx',
-                           mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-                           use_container_width=True, type='primary')
-        st.caption('File gồm dự báo mô hình, đánh giá, sai số theo tháng, cơ cấu ngày, kết quả đã chốt, tham số và chi tiết lịch. API Key không được xuất.')
+        result = st.session_state.res_output
+        calendar_detail = calendar_detail_for_dataframe(df_input_main, holidays_map, holiday_dates, outage_dates_map, k_default)
+        sources = pd.DataFrame({'Tham số': ['Seed', 'Dấu vết đầu vào', 'Hệ số lịch đang dùng', 'Đơn vị'],
+                                'Giá trị': ['42', forecast_id, str(k_default), 'kWh']})
+        replay = snapshots.reindex(pd.to_datetime(result[ISSUE])).copy().reset_index()
+        replay[PLAN_DAYS] = result['Ngày tương đương'].to_numpy()
+        sheets = {'Du_bao_mo_hinh': result, 'Ban_luu_14': replay,
+                  'Lich_dang_dung': calendar_detail, 'Tham_so': sources}
+        skipped = st.session_state.get('unavailable')
+        if skipped is not None and not skipped.empty:
+            sheets['Ky_chua_du_bao'] = skipped
+        if 'evaluation' in st.session_state:
+            sheets['Danh_gia'], sheets['Sai_so_thang'] = st.session_state.evaluation
+        st.download_button('Tải báo cáo Excel', data=excel_bytes(sheets),
+                           file_name='du_bao_tay_ninh_ngay_14.xlsx', type='primary')

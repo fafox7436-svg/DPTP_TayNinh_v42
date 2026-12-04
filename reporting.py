@@ -2,13 +2,11 @@
 from __future__ import annotations
 
 import io
-import json
 
 import pandas as pd
 from openpyxl.styles import Alignment, Font, PatternFill
 
-from data_io import DAYS, ENERGY, HUMIDITY, MONTH, OUTAGE, TEMP, YEAR, InputError
-from lich_nghi_goc import DEFAULT_HOLIDAYS
+from forecast.config import ENERGY, SNAP_COLS
 
 
 def excel_bytes(sheets: dict[str, pd.DataFrame]) -> bytes:
@@ -38,45 +36,17 @@ def excel_bytes(sheets: dict[str, pd.DataFrame]) -> bytes:
 
 
 def input_template() -> bytes:
+    """Một tệp có thể nạp ở cả ba ô của ứng dụng."""
     return excel_bytes({
-        "Lich_su": pd.DataFrame(columns=[YEAR, MONTH, ENERGY, TEMP, HUMIDITY, DAYS, OUTAGE]),
-        "Du_bao": pd.DataFrame(columns=[YEAR, MONTH, TEMP, HUMIDITY, DAYS, OUTAGE]),
-        "Lich_nghi": pd.DataFrame(DEFAULT_HOLIDAYS),
-        "Huong_dan": pd.DataFrame({"Nội dung": [
-            "Điền các sheet, sau đó có thể tải cùng tệp vào cả hai ô Lịch sử và Dự báo; chọn đúng sheet.",
-            "Ưu tiên một dòng/tháng. Giữ nguyên thứ tự đầu vào để tái lập mô hình gốc; không tự sắp xếp.",
-            "Tổng thương phẩm: toàn bộ hai tệp dùng cùng đơn vị kWh hoặc triệu kWh đã chọn trong ứng dụng.",
-            "Mô hình gốc chỉ dùng cột đặc trưng có ở cả hai bảng. Kiểm tra đầy đủ nhiệt độ/độ ẩm đã dùng trước đây.",
-            "Số ngày: có thể xóa cột để tính từ lịch. Số ngày cắt điện: có thể xóa cột để mặc định 0.",
-            "Số ngày cắt điện giữ quy tắc int() của mã gốc: phần thập phân bị bỏ khi tính toán.",
-            "Lich_nghi: Năm, Tháng, Tết Âm, Lễ Nhỏ. Bảng mặc định được chép nguyên từ mã gốc 2023–2027.",
-            "Dùng đúng lịch và hệ số của lần chạy cần đối chiếu. Bảng mặc định không thay thế lịch đã được đơn vị xác nhận.",
-        ]}),
+        'Lich_su': pd.DataFrame(columns=['Năm', 'Tháng', ENERGY]),
+        'Du_bao': pd.DataFrame(columns=['Năm', 'Tháng']),
+        'Ban_luu_14': pd.DataFrame(columns=SNAP_COLS),
+        'Huong_dan': pd.DataFrame({'Sheet': ['Lich_su', 'Du_bao', 'Ban_luu_14', 'Ban_luu_14', 'Đơn vị'],
+            'Nội dung': [
+                'Một dòng mỗi tháng đã chốt. Có thể thêm Nhiệt độ TB và Độ ẩm. Nếu có cả số ước, thêm Trạng thái ghi Chốt hoặc Ước cho từng dòng.',
+                'Mỗi dòng là tháng đích của một lần phát hành. Ví dụ tháng 12/2026 cần số chốt đến hết tháng 10/2026.',
+                'Ngày phát hành 14/11/2026 đi với ước cả tháng 11 tại thời điểm phát hành. Các cột thời tiết và ngày tương đương là kế hoạch cho tháng 12.',
+                'Chỉ dùng số đã lưu tại kỳ phát hành. Để trống trường chưa có. Có thể nạp từ sheet Ban_luu_14 của báo cáo đã xuất.',
+                'Thương phẩm và số ước dùng kWh, nhiệt độ dùng °C, độ ẩm dùng %.'
+            ]})
     })
-
-
-def scenario_json(signature: str, model: str, scenarios: pd.DataFrame) -> bytes:
-    return json.dumps({"schema_version": 1, "run_signature": signature, "model": model,
-                       "scenarios": scenarios.to_dict(orient="records")},
-                      ensure_ascii=False, allow_nan=False, indent=2).encode("utf-8")
-
-
-def restore_scenarios(data: bytes, signature: str, expected: pd.DataFrame,
-                      models: list[str]) -> tuple[str, pd.DataFrame]:
-    if len(data) > 1_000_000:
-        raise InputError("Tệp phương án vượt 1 MB.")
-    try:
-        obj = json.loads(data.decode("utf-8"))
-        if obj["schema_version"] != 1 or obj["run_signature"] != signature:
-            raise InputError("Phương án thuộc dữ liệu hoặc cấu hình khác. Hãy dùng đúng hai tệp và cấu hình gốc.")
-        if obj["model"] not in models:
-            raise InputError("Mô hình của phương án không có trong lần dự báo này.")
-        frame = pd.DataFrame(obj["scenarios"])
-        if set(frame.columns) != set(expected.columns) or frame["Tháng"].tolist() != expected["Tháng"].tolist():
-            raise InputError("Cấu trúc hoặc danh sách tháng của phương án không hợp lệ.")
-        frame.index = expected.index.copy()
-        return obj["model"], frame[expected.columns]
-    except InputError:
-        raise
-    except (KeyError, TypeError, ValueError, UnicodeDecodeError) as exc:
-        raise InputError("Tệp JSON phương án không hợp lệ.") from exc
