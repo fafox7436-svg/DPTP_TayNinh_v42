@@ -8,12 +8,11 @@ from typing import Callable
 import numpy as np
 import pandas as pd
 from sklearn.exceptions import ConvergenceWarning
+from forecast.config import HYBRID, RF_HYBRID, NEURAL
 from data_io import DAYS, ENERGY, MONTH, OUTAGE, YEAR, InputError
 from loi_du_bao_goc import chay_mo_hinh_goc, tao_dac_trung
 
-VERSION = "2.1.0-loi-goc"
-TREND, NAIVE = "Xu hướng", "Cùng kỳ (chuẩn hóa ngày)"
-RF, XGB, NN = "Random Forest", "XGBoost", "Neural Network"
+VERSION = "2.2.0-hybrid"
 DAY_TYPES = ["Ngày thường", "Thứ Hai", "Thứ Bảy", "Chủ nhật", "Lễ", "Tết", "Cắt điện"]
 LEGACY_COLUMNS = ["So_Ngay_Thuong", "So_Ngay_T2", "So_Ngay_T7", "So_Ngay_CN", "So_Ngay_Le_Nho", "So_Ngay_Tet_Am", "So_Ngay_Cat_Dien"]
 HOLIDAY_COLUMNS = [YEAR, MONTH, "Tết Âm", "Lễ Nhỏ"]
@@ -105,7 +104,7 @@ def fingerprint(*parts):
     return digest.hexdigest()
 
 def available_models():
-    return [NN, RF, XGB, TREND, NAIVE]
+    return [NEURAL, RF_HYBRID, HYBRID]
 
 def predict_models(history, future, holidays, factors, seed=42, models=None):
     if history.empty or future.empty:
@@ -118,22 +117,14 @@ def predict_models(history, future, holidays, factors, seed=42, models=None):
         raise InputError("Ngày tương đương lịch sử phải lớn hơn 0; kiểm tra lịch và hệ số.")
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always", ConvergenceWarning)
-        nn, rf, xgb, trend = chay_mo_hinh_goc(history, future, holidays, factors.legacy(), seed)
-    mapping = {NN: nn, RF: rf, XGB: xgb, TREND: trend}
+        nn, rf, xgb = chay_mo_hinh_goc(history, future, holidays, factors.legacy(), seed)
+    mapping = {NEURAL: nn, RF_HYBRID: rf, HYBRID: xgb}
     output = pred[["Date", YEAR, MONTH, DAYS, OUTAGE, *DAY_TYPES, "Ngày tương đương"]].copy()
     notes = []
     if any(issubclass(w.category, ConvergenceWarning) for w in caught):
-        notes.append("NN báo chưa hội tụ đầy đủ với giới hạn của mã gốc; cấu hình không bị tự thay đổi.")
+        notes.append("Neural Network đạt giới hạn vòng lặp trước khi hội tụ.")
     for name in selected:
-        if name == NAIVE:
-            values = []
-            for _, row in pred.iterrows():
-                previous = train[(train[YEAR] == row[YEAR] - 1) & (train[MONTH] == row[MONTH])]
-                values.append(float(previous.iloc[0][ENERGY]) / float(previous.iloc[0]["Ngày tương đương"])
-                    * float(row["Ngày tương đương"]) if len(previous) == 1 else np.nan)
-            output[name] = values
-        else:
-            output[name] = mapping[name].to_numpy()
+        output[name] = mapping[name].to_numpy()
         if not np.isfinite(output[name]).all():
             notes.append(f"{name}: có giá trị không hữu hạn hoặc thiếu dữ liệu đối chiếu.")
     return output, notes

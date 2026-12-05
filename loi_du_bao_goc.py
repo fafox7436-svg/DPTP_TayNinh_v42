@@ -1,36 +1,4 @@
-# -*- coding: utf-8 -*-
-"""Lõi dự báo khôi phục từ mã gốc do người sử dụng cung cấp.
-
-Hai hàm tao_dac_trung và chay_mo_hinh_goc giữ nguyên phép tính, thứ tự
-đặc trưng và tham số của NN, Random Forest, XGBoost trong mã gốc.
-Chỉ khôi phục xuống dòng/thụt lề và tách phần tính toán khỏi giao diện.
-
-Cách dùng trong chương trình vốn gọi chay_mo_hinh_goc:
-
-    from loi_du_bao_goc import chay_mo_hinh_goc
-
-    p_nn, p_rf, p_xg, p_trend = chay_mo_hinh_goc(
-        df_train, df_input, USER_HOLIDAYS_MAP, K_DICT_DEFAULT, seed=seed_val
-    )
-
-Nếu cần giữ bộ nhớ đệm Streamlit của mã gốc, đặt trong tệp giao diện:
-
-    chay_mo_hinh_goc = st.cache_data(show_spinner=False)(chay_mo_hinh_goc)
-
-holidays_map: {(nam, thang): (so_ngay_tet, so_ngay_le)}.
-k_dict: các khóa T2, T7, CN, Le, Tet, CatDien, lấy từ cấu hình đang dùng.
-df_train và df_input là bảng gốc trước tiền xử lý của v2. Không truyền
-đầu vào đã biến đổi thành sin/cos hoặc log của v2 vào các hàm này.
-
-Trong bộ mã đầy đủ, forecasting.py gọi trực tiếp mô-đun này.
-Khởi động giao diện bằng: python -m streamlit run chay_web.py.
-
-Để tái lập kết quả đang chạy, cần cùng dữ liệu, thứ tự dòng, đơn vị,
-lịch nghỉ, hệ số, seed và phiên bản các thư viện như môi trường gốc.
-Không cố định thêm những tham số mà mã gốc để theo mặc định thư viện.
-Các giả định lịch/cắt điện cũ được giữ để bảo toàn phép tính, không phải
-khẳng định mọi giả định đó đã được kiểm chứng bằng dữ liệu thực tế.
-"""
+"""Neural với hệ số k và hai nhánh cây học phần dư theo lịch gốc của Lê Minh Trí."""
 
 import calendar
 
@@ -131,11 +99,9 @@ def chay_mo_hinh_goc(df_train, df_input, holidays_map, k_dict, seed=42):
     pred_nn_base = np.expm1(nn.predict(scaler.transform(X_pred)))
     pred_rf_base = np.expm1(rf.predict(X_pred) + trend_future)
     pred_xg_base = np.expm1(xg.predict(X_pred) + trend_future)
-    pred_trend_base = np.expm1(trend_future)
 
     # Quy ra tổng tháng
     pred_nn = pred_nn_base * df_input['Ngay_Tuong_Duong']
     pred_rf = pred_rf_base * df_input['Ngay_Tuong_Duong']
     pred_xg = pred_xg_base * df_input['Ngay_Tuong_Duong']
-    pred_trend = pred_trend_base * df_input['Ngay_Tuong_Duong']
-    return pred_nn, pred_rf, pred_xg, pred_trend
+    return pred_nn, pred_rf, pred_xg

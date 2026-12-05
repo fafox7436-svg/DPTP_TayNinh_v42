@@ -2,7 +2,7 @@
 import numpy as np
 import pandas as pd
 
-from .config import DEFAULT_K, ENERGY, ESTIMATE, EST_MODEL, EST_BASE, MODELS, SEASONAL
+from .config import DEFAULT_K, ENERGY, ESTIMATE, EST_MODEL, MODELS
 from .data import tao_dac_trung
 from .issued import HOLIDAY_COUNTS, forecast_one, periods, prepare_history
 
@@ -27,9 +27,6 @@ def summarize(detail):
     for stage, segment in detail[detail['Giai đoạn'] != 'Tháng đệm'].groupby('Giai đoạn', sort=False):
         groups = [('Đủ các kỳ', segment)]
         paired = segment.dropna(subset=[EST_MODEL])
-        estimate_only = segment.dropna(subset=[EST_BASE])
-        if 0 < len(estimate_only) < len(segment) and not estimate_only.index.equals(paired.index):
-            groups.append(('Có phương án số ước cùng kỳ', estimate_only))
         if not paired.empty:
             groups.append(('Có dự báo dùng số ước', paired))
         for group, data in groups:
@@ -37,34 +34,34 @@ def summarize(detail):
                 if data[model].isna().any():
                     continue
                 values = metrics(data['Thực tế chốt'], data[model])
-                ref = (data[SEASONAL] - data['Thực tế chốt']).abs().mean()
-                skill = 100 * (1 - values['MAE (kWh)'] / ref) if ref > 0 else np.nan
                 rows.append({'Giai đoạn': stage, 'Tập so sánh': group, 'Mô hình': model,
-                             **values, 'Giảm MAE so với cùng kỳ (%)': skill})
+                             **values})
     return pd.DataFrame(rows)
 
 
-def backtest(history, snapshots, default_holidays, n_months, test_months):
+def replay_months(history, snapshots, default_holidays, n_months):
     prepared = prepare_history(history, default_holidays)
-    # First eligible target needs 12 closed months plus the current (unchốt) month.
-    if not (1 <= test_months <= n_months - 2 and n_months <= len(prepared) - 13):
-        raise ValueError('Cần đủ tháng cho tập phát triển và tập kiểm tra cuối, sau 12 tháng chốt ban đầu.')
+    if not 1 <= n_months <= len(prepared) - 13:
+        raise ValueError('Chưa đủ lịch sử để tái lập các kỳ đã chọn.')
     selected = prepared.index[-n_months:]
     # Dựng lịch đích chỉ từ năm/tháng. Không truyền thực đo thời tiết, cắt điện hay k của phiên.
     calendar = tao_dac_trung(prepared.loc[selected, ['Năm', 'Tháng']], HOLIDAY_COUNTS,
                              default_holidays, k_dict=DEFAULT_K)
     rows = []
-    for i, target in enumerate(selected):
+    for target in selected:
         row = forecast_one(prepared, target, snapshots, calendar.loc[[target]])
-        first_test = n_months - test_months
-        if i == first_test - 1:
-            row['Giai đoạn'] = 'Tháng đệm'
-        else:
-            row['Giai đoạn'] = 'Phát triển' if i < first_test else 'Kiểm tra cuối'
         row['Thực tế chốt'] = float(prepared.at[target, ENERGY])
         row['Tháng có Tết'] = bool(calendar.at[target, 'So_Ngay_Tet_Am'])
         rows.append(row)
-    detail = pd.DataFrame(rows)
+    return pd.DataFrame(rows)
+
+
+def backtest(history, snapshots, default_holidays, n_months, test_months):
+    if not 1 <= test_months <= n_months - 2:
+        raise ValueError('Cần có tháng phát triển, tháng đệm và tháng kiểm tra cuối.')
+    detail = replay_months(history, snapshots, default_holidays, n_months)
+    development = n_months - test_months - 1
+    detail['Giai đoạn'] = ['Phát triển'] * development + ['Tháng đệm'] + ['Kiểm tra cuối'] * test_months
     return summarize(detail), detail
 
 
@@ -78,14 +75,3 @@ def estimate_pairs(history, snapshots, target):
     paired['Sai lệch ước − chốt (kWh)'] = paired['Ước ngày 14 (kWh)'] - paired['Chốt tháng n (kWh)']
     paired.insert(0, 'Tháng phát hành', paired.index.astype(str))
     return paired.reset_index(drop=True)
-
-
-def transfer_diagnostic(history, targets):
-    """Phép thử sau khi chốt tháng n, tách khỏi mọi dự báo phát hành."""
-    actual = history.set_index(periods(history))[ENERGY]
-    def at(lag):
-        return actual.reindex(targets - lag).to_numpy(float)
-    denominator = at(13)
-    ratio = np.divide(at(12), denominator, out=np.full(len(targets), np.nan), where=denominator > 0)
-    return pd.DataFrame({'Tháng đích': targets.astype(str), 'Chốt tháng n+1 (kWh)': at(0),
-                         'Đối chiếu dùng số chốt tháng n (kWh)': at(1) * ratio}).dropna()
