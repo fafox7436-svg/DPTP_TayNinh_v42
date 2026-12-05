@@ -23,9 +23,9 @@ from forecast.calendar_utils import (
     normalize_holiday_dates,
 )
 from forecast.config import (DEFAULT_HOLIDAYS, DEFAULT_K, ENERGY, ESTIMATE, EST_BASE, EST_MODEL,
-                             FUTURE_WEATHER, HYBRID, ISSUE, MODELS, PLAN_DAYS, WEATHER, culture_day_rows)
+                             FUTURE_WEATHER, HYBRID, ISSUE, LAG_MODEL, MODELS, PLAN_DAYS, WEATHER, culture_day_rows)
 from forecast.data import tao_dac_trung
-from forecast.evaluation import backtest
+from forecast.evaluation import backtest, estimate_pairs, metrics as error_metrics, transfer_diagnostic
 from forecast.issued import closed_history, forecast_one, issue_for, periods, prepare_history, read_snapshots
 
 warnings.filterwarnings('ignore', category=FutureWarning)
@@ -175,13 +175,31 @@ def load_monthly(upload, history):
         return None
 
 
-def snapshot_table(upload):
+def snapshot_table(upload, *, embedded=False):
     if upload is None:
         return read_snapshots()
     with pd.ExcelFile(BytesIO(upload.getvalue())) as book:
         names = visible_sheet_names(book)
+        if embedded and 'Ban_luu_14' not in names:
+            return read_snapshots()
         sheet = 'Ban_luu_14' if 'Ban_luu_14' in names else names[0]
         return read_snapshots(pd.read_excel(book, sheet_name=sheet))
+
+
+def read_issue_files(history_upload, forecast_upload, optional_upload):
+    records = read_snapshots()
+    for upload, embedded in ((history_upload, True), (forecast_upload, True), (optional_upload, False)):
+        incoming = snapshot_table(upload, embedded=embedded)
+        if incoming.empty:
+            continue
+        existing, incoming = records.align(incoming)
+        conflict = existing.notna() & incoming.notna() & existing.ne(incoming)
+        if conflict.any().any():
+            day = conflict.index[conflict.any(axis=1)][0]
+            field = conflict.loc[day].idxmax()
+            raise ValueError(f'Hai file có giá trị khác nhau cho {field} ngày {day:%d/%m/%Y}.')
+        records = existing.combine_first(incoming)
+    return records.sort_index()
 
 
 FILE_FORECAST = 'XGBoost theo thời tiết trong file'
@@ -624,7 +642,7 @@ with st.expander('Bổ sung bản lưu ngày 14 nếu đã có'):
     f_snapshot = st.file_uploader('Bản lưu tại ngày 14 (Excel)', type=['xlsx', 'xls'], key='snapshot_input')
     st.caption('Tệp tùy chọn dùng để kiểm định các số ước và dự báo thời tiết đã lưu đúng ngày phát hành.')
 try:
-    snapshots = snapshot_table(f_snapshot)
+    snapshots = read_issue_files(f_train, f_input, f_snapshot)
 except Exception as exc:
     st.error(f'Bảng lưu ngày 14 chưa hợp lệ. {exc}')
     snapshots = None
@@ -868,6 +886,39 @@ with tabs[3]:
         st.dataframe(comparison, hide_index=True, column_config={
             name: st.column_config.NumberColumn(format='localized', step=1)
             for name in comparison.columns[2:]})
+        st.subheader('Độ tin cậy của số ước tháng phát hành')
+        audit_rows = []
+        for (_, record), target in zip(res.iterrows(), periods(res)):
+            pairs = estimate_pairs(df_train_main, snapshots, target)
+            current = record.get(ESTIMATE)
+            source = 'Bản lưu ngày 14'
+            if pd.isna(current):
+                current, source = record.get(ISSUE_VALUE), 'Dòng tháng phát hành trong file lịch sử'
+            baseline = record.get(EST_BASE)
+            if pd.isna(baseline):
+                baseline = record.get(FILE_BASELINE)
+            stats = error_metrics(pairs['Chốt tháng n (kWh)'], pairs['Ước ngày 14 (kWh)']) if len(pairs) else {}
+            audit_rows.append({'Tháng đích': str(target), 'Tháng ước': str(target - 1),
+                               'Ước cả tháng (kWh)': current, 'Nguồn số ước': source if pd.notna(current) else 'Chưa có',
+                               'Số cặp ước – chốt trước kỳ này': len(pairs),
+                               'WAPE của số ước (%)': stats.get('WAPE (%)'),
+                               'Ước trừ chốt bình quân (kWh)': stats.get('Bias (kWh)'),
+                               'Dự báo theo tỷ lệ cùng kỳ (kWh)': baseline,
+                               'Mức đổi khi số ước đổi 1% (kWh)': baseline * .01 if pd.notna(baseline) else None})
+        audit = pd.DataFrame(audit_rows)
+        if len(audit) == 1:
+            item = audit.iloc[0]
+            if pd.notna(item['Ước cả tháng (kWh)']):
+                st.write(f"Số ước tháng {item['Tháng ước']} là **{item['Ước cả tháng (kWh)']:,.0f} kWh**."
+                         .replace(',', '.'))
+            if item['Số cặp ước – chốt trước kỳ này'] == 0:
+                st.info('Có 0 cặp số ước ngày 14 và số chốt cùng tháng trước kỳ này. '
+                        'Chưa đo được sai số của số ước. Dự báo Hybrid chính dùng lịch sử đã chốt.')
+            if pd.notna(item['Dự báo theo tỷ lệ cùng kỳ (kWh)']):
+                st.write((f"Đối chiếu theo tỷ lệ chuyển tháng cùng kỳ: **{item['Dự báo theo tỷ lệ cùng kỳ (kWh)']:,.0f} kWh**. "
+                          f"Số ước thay đổi 1% làm kết quả đối chiếu thay đổi {item['Mức đổi khi số ước đổi 1% (kWh)']:,.0f} kWh.")
+                         .replace(',', '.'))
+        st.dataframe(audit, hide_index=True)
         with st.expander('Số tháng phát hành, phương án đối chiếu và chi tiết đầu vào'):
             if ISSUE_VALUE in res:
                 st.caption('Sản lượng tháng phát hành đọc từ dòng cuối file lịch sử. '
@@ -901,13 +952,38 @@ with tabs[4]:
             st.error(str(exc))
     if 'evaluation' in st.session_state:
         metrics, detail = st.session_state.evaluation
+        st.markdown('**So sánh mô hình theo cách trình bày của GloElecLoad**')
+        st.caption('Bảng III và Hình 8–9 so dự báo với thực tế trên cùng các mốc. '
+                   'Ở Tây Ninh, mỗi điểm là một tháng. XGBoost hybrid học phần dư sau xu hướng. '
+                   'Neural Network dùng MLP. Các phép đo MAE, RMSE, MAPE, sMAPE và R² tính từ dữ liệu Tây Ninh.')
         st.dataframe(metrics, hide_index=True)
         st.dataframe(detail, hide_index=True)
         st.caption('Bias dương là dự báo cao. MAPE loại những kỳ thực tế bằng 0; WAPE dùng tổng sản lượng. '
                    'Cột giảm MAE dương nghĩa là tốt hơn phương án lấy sản lượng cùng kỳ.')
         model = st.selectbox('Đường dự báo để đối chiếu', [m for m in MODELS if detail[m].notna().any()])
-        chart = detail.assign(Kỳ=periods(detail).astype(str)).set_index('Kỳ')[['Thực tế chốt', model]]
-        st.line_chart(chart)
+        series = st.multiselect('Mô hình trên biểu đồ', [m for m in MODELS if detail[m].notna().any()],
+                                default=[HYBRID, 'Random Forest', 'Neural Network'])
+        chart = detail.assign(Kỳ=periods(detail).astype(str)).set_index('Kỳ')[['Thực tế chốt', *series]]
+        st.line_chart(chart, y_label='Điện thương phẩm (kWh)')
+        st.markdown('**Số ước có giúp dự báo tháng kế tiếp tốt hơn?**')
+        final = detail.loc[detail['Giai đoạn'].eq('Kiểm tra cuối')]
+        paired = final.dropna(subset=[LAG_MODEL, EST_MODEL])
+        if paired.empty:
+            st.write(f'Có 0/{len(final)} tháng kiểm tra so được hai nhánh Hybrid có và không có số ước. '
+                     'Chưa xác định được việc thêm số ước có giảm sai số dự báo.')
+        else:
+            values = [{'Mô hình': m, **error_metrics(paired['Thực tế chốt'], paired[m])}
+                      for m in [LAG_MODEL, EST_MODEL]]
+            st.dataframe(pd.DataFrame(values)[['Mô hình','Số kỳ','MAE (kWh)','WAPE (%)','Bias (kWh)']], hide_index=True)
+            st.caption('Hai dòng dùng cùng những tháng kiểm tra. So sánh mô hình cùng có độ trễ, chỉ khác biến số ước.')
+        transfer = transfer_diagnostic(df_train_main, periods(final))
+        if not transfer.empty:
+            diagnostic = error_metrics(transfer.iloc[:, 1], transfer.iloc[:, 2])
+            st.write(f"Nếu thay số ước bằng số đã chốt của tháng n, quy tắc nhân tỷ lệ chuyển tháng cùng kỳ có "
+                     f"WAPE {diagnostic['WAPE (%)']:.2f}% trên {len(transfer)} tháng kiểm tra."
+                     if pd.notna(diagnostic['WAPE (%)']) else 'Tổng điện thương phẩm bằng 0 nên WAPE không xác định.')
+            st.caption('Phép thử hồi cứu này dùng số chốt có sau ngày 14 để đo riêng sai số của quy tắc chuyển tháng.')
+
         errors = detail[['Năm', 'Tháng', 'Tháng có Tết', 'Giai đoạn']].copy()
         errors['Sai số (kWh)'] = detail[model] - detail['Thực tế chốt']
         errors['APE (%)'] = 100 * errors['Sai số (kWh)'].abs() / detail['Thực tế chốt'].where(detail['Thực tế chốt'] != 0)
@@ -936,11 +1012,12 @@ with tabs[5]:
         replay = snapshots.reindex(pd.to_datetime(result[ISSUE])).copy().reset_index()
         replay[PLAN_DAYS] = result['Ngày tương đương'].to_numpy()
         sheets = {'Du_bao_mo_hinh': result, 'Ban_luu_14': replay,
-                  'Lich_dang_dung': calendar_detail, 'Tham_so': sources}
+                  'Lich_dang_dung': calendar_detail, 'Tham_so': sources, 'Do_tin_cay_so_uoc': audit}
         skipped = st.session_state.get('unavailable')
         if skipped is not None and not skipped.empty:
             sheets['Ky_chua_du_bao'] = skipped
         if 'evaluation' in st.session_state:
             sheets['Danh_gia'], sheets['Sai_so_thang'] = st.session_state.evaluation
+            sheets['Hoi_cuu_ty_le_chuyen_thang'] = transfer
         st.download_button('Tải báo cáo Excel', data=excel_bytes(sheets),
                            file_name='du_bao_tay_ninh_ngay_14.xlsx', type='primary')
