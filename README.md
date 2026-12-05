@@ -11,15 +11,17 @@ python -m pip install -r requirements.txt
 python -m streamlit run chay_web.py
 ```
 
-Có thể dùng `app.py` làm điểm khởi động. Trên giao diện, tải mẫu, điền các sheet, rồi nạp cùng tệp vào các ô tương ứng. Nếu dùng các tệp Excel tách rời, chọn đúng sheet lịch sử và dự báo. **Dữ liệu & lịch** quản lý lịch đơn vị. **Tính hệ số k** phân tích Excel điện nhận/giao và áp dụng cho tháng đã chọn. **Dự báo** và **Đánh giá mô hình** có thể chạy riêng. Báo cáo cho phép lưu lại đầu vào đã biết tại ngày phát hành.
+Nạp hai file Excel đang dùng tại đơn vị. Ứng dụng chọn sheet **Bang tinh 5 tppt** cho lịch sử và **Sheet1** cho dữ liệu dự báo nếu có. Khi file chứa cả các năm trước, ô **Tháng cần dự báo** ưu tiên các tháng sau dòng cuối lịch sử. Có thể chọn lại kỳ hoặc chọn nhiều tháng. Nhấn **Dự báo → Chạy dự báo** để xem sản lượng kWh.
 
-| Sheet | Dữ liệu dùng |
+| Nguồn | Dữ liệu dùng |
 |---|---|
-| Lich_su | Năm, Tháng, Tổng thương phẩm đã chốt, một dòng mỗi tháng liên tục. Có thể thêm Nhiệt độ TB (°C), Độ ẩm (%), số ngày cắt điện hoặc ngày cắt điện cụ thể. Nếu trộn số chốt và số ước trong cùng bảng, thêm cột Trạng thái ghi Chốt/Ước. Khi thiếu cột này, ứng dụng hiểu các dòng là số chốt. |
-| Du_bao | Năm, Tháng của kỳ đích. Có thể kèm thông tin cắt điện theo kế hoạch đã biết ngày 14. Mỗi dòng được tính với một ngày phát hành riêng. Kỳ thiếu tháng chốt n−1 được ghi rõ lý do. |
-| Ban_luu_14 | Một dòng cho mỗi Ngày phát hành, định dạng ngày Excel, YYYY-MM-DD hoặc dd/mm/yyyy. Ước thương phẩm tháng phát hành là số ước cả tháng n đúng ngày 14. Nhiệt độ dự báo, Độ ẩm dự báo và Ngày tương đương kế hoạch thuộc tháng n+1. Các giá trị chưa có để trống. |
+| Lịch sử | Năm, Tháng, Tổng thương phẩm. Giữ được các cột thời tiết và ngày cắt điện của đơn vị. Mỗi kỳ học từ số chốt đến hết n−1. Nếu file có cột Trạng thái, các dòng Ước được loại khỏi tập số chốt. |
+| File dự báo | Năm, Tháng và các cột thời tiết nếu có. Tab Dự báo hiển thị thêm kết quả Hybrid theo thời tiết của tháng đích trong Excel khi giá trị chưa có bản lưu ngày 14. |
+| Bản lưu ngày 14 (tùy chọn) | Ngày phát hành và các trường đã biết tại ngày đó gồm số ước cả tháng n, nhiệt độ, độ ẩm và ngày tương đương kế hoạch của tháng n+1. |
 
-Nếu chưa lưu thời tiết cho một kỳ, chương trình lấy trung bình đúng tháng dương lịch trong các năm đã chốt. Nếu lịch sử không có cột thời tiết, mô hình dùng các biến lịch và các đặc trưng còn lại. Thời tiết thực đo của tháng đích trong lịch sử chỉ có thể phục vụ huấn luyện ở những kỳ sau khi tháng đó đã chốt.
+Dự báo kỳ ngày 14 ưu tiên thời tiết đã lưu và dùng trung bình cùng tháng trong lịch sử cho trường còn thiếu. Phần kiểm định cũng áp dụng quy tắc này. Dòng tháng phát hành trong file lịch sử có thể dùng để tính thêm một phương án đối chiếu theo tỷ lệ chuyển tháng cùng kỳ. Ngày có số liệu cần được xác minh trước khi dùng dòng này để kiểm định. Đối chiếu riêng các mô hình ở tab **Đánh giá mô hình**.
+
+Lịch cụ thể ghi ngày 24/11 là Ngày Văn hóa Việt Nam từ năm 2026 theo Điều 2 Nghị quyết 28/2026/QH16. Tab **Dữ liệu & lịch** cho phép xem và chỉnh lịch nghiệp vụ của đơn vị. Tab **Tính hệ số k** sử dụng điện nhận/giao để tính hệ số cho tháng đã chọn.
 
 Khi tính k, kỳ phát hành 14/11 chỉ dùng điện ngày đến hết 13/11. Kiểm tra phạm vi công tơ, số mẫu và các thay đổi ranh giới trước khi áp dụng. Để tái hiện phương án đã phát hành, lưu sheet Ban_luu_14 trong file kết quả. Trường Ngày tương đương kế hoạch chốt tác động gộp của lịch, k và cắt điện. Lịch hiện tại có thể đã được sửa ở kỳ sau. Cần lưu thêm lịch chi tiết và tệp nguồn nếu muốn truy nguyên từng hệ số.
 

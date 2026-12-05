@@ -13,7 +13,7 @@ import pandas as pd
 import streamlit as st
 
 from data_io import inspect_workbook, read_table, validate_monthly, visible_sheet_names
-from reporting import excel_bytes, input_template
+from reporting import excel_bytes
 from forecast.daily_ui import render_empirical_k_calculator
 from forecast.calendar_state import dump_calendar, load_calendar
 from forecast.calendar_utils import (
@@ -22,10 +22,11 @@ from forecast.calendar_utils import (
     calendar_detail_for_dataframe,
     normalize_holiday_dates,
 )
-from forecast.config import DEFAULT_HOLIDAYS, DEFAULT_K, ENERGY, EST_BASE, EST_MODEL, ISSUE, MODELS, PLAN_DAYS
+from forecast.config import (DEFAULT_HOLIDAYS, DEFAULT_K, ENERGY, ESTIMATE, EST_BASE, EST_MODEL,
+                             FUTURE_WEATHER, HYBRID, ISSUE, MODELS, PLAN_DAYS, WEATHER, culture_day_rows)
 from forecast.data import tao_dac_trung
 from forecast.evaluation import backtest
-from forecast.issued import forecast_one, periods, prepare_history, read_snapshots
+from forecast.issued import closed_history, forecast_one, issue_for, periods, prepare_history, read_snapshots
 
 warnings.filterwarnings('ignore', category=FutureWarning)
 
@@ -146,8 +147,8 @@ def load_monthly(upload, history):
     try:
         content = upload.getvalue()
         sheets = inspect_workbook(content)
-        preferred = 'Lich_su' if history else 'Du_bao'
-        default = next((i for i, (name, _) in enumerate(sheets) if name == preferred), 0)
+        preferred = ('Lich_su', 'Bang tinh 5 tppt') if history else ('Du_bao', 'Sheet1')
+        default = next((i for name in preferred for i, entry in enumerate(sheets) if entry[0] == name), 0)
         selected = st.selectbox('Sheet lịch sử' if history else 'Sheet tháng dự báo',
                                 sheets, index=default, format_func=lambda item: item[0])
         raw = read_table(content, *selected)
@@ -155,10 +156,9 @@ def load_monthly(upload, history):
             status = raw['Trạng thái'].astype(str).str.strip().str.casefold()
             if not status.isin(['chốt', 'đã chốt', 'ước', 'ước tính']).all():
                 raise ValueError('Trạng thái cần ghi Chốt hoặc Ước cho từng tháng.')
-            raw = raw.loc[status.isin(['chốt', 'đã chốt'])].copy()
+            raw['Trạng thái'] = status
         if not history:
-            # Mẫu cũ có cột thời tiết hoặc thực tế; bản lưu ngày 14 mới là nguồn đặc trưng.
-            raw = raw.drop(columns=[ENERGY, 'Nhiệt độ TB', 'Độ ẩm'], errors='ignore')
+            raw = raw.drop(columns=ENERGY, errors='ignore')
         result = validate_monthly(raw, history=history)
         if result.errors:
             raise ValueError(' '.join(result.errors))
@@ -184,14 +184,46 @@ def snapshot_table(upload):
         return read_snapshots(pd.read_excel(book, sheet_name=sheet))
 
 
+FILE_FORECAST = 'XGBoost theo thời tiết trong file'
+ISSUE_VALUE = 'Sản lượng tháng phát hành trong file lịch sử'
+FILE_BASELINE = 'Đối chiếu theo sản lượng tháng phát hành trong file'
+
+
+def reference_holidays(*frames, years=()):
+    chosen = {2026, 2027, *years}
+    for frame in frames:
+        if frame is not None:
+            chosen.update(frame['Năm'].astype(int))
+    return pd.DataFrame(DEFAULT_SPECIFIC_HOLIDAYS + culture_day_rows(chosen))
+
+
 @st.cache_data(show_spinner=False)
-def run_forecasts(history, targets, snapshots, holidays_map, holiday_dates, outages, k):
-    prepared = prepare_history(history, pd.DataFrame(DEFAULT_SPECIFIC_HOLIDAYS))
+def run_forecasts(history, targets, snapshots, holidays_map, holiday_dates, outages, k, latest_issue_value):
+    prepared = prepare_history(history, reference_holidays(history))
     calendars = tao_dac_trung(targets, holidays_map, holiday_dates, outages, k)
     rows, unavailable = [], []
     for idx, target in zip(calendars.index, periods(calendars)):
         try:
-            rows.append(forecast_one(prepared, target, snapshots, calendars.loc[[idx]]))
+            calendar_row = calendars.loc[[idx]]
+            result = forecast_one(prepared, target, snapshots, calendar_row)
+            issue = issue_for(target)
+            archive = snapshots.reindex([issue]).iloc[0]
+            file_weather = any(name in history and pd.notna(calendar_row.iloc[0].get(name))
+                               and pd.isna(archive[column]) for name, column in zip(WEATHER, FUTURE_WEATHER))
+            if file_weather:
+                scenario = forecast_one(prepared, target, snapshots, calendar_row, use_file_weather=True)
+                result[FILE_FORECAST] = scenario[HYBRID]
+                result['Nguồn thời tiết kịch bản'] = scenario['Nguồn thời tiết']
+                for name in WEATHER:
+                    if name in calendar_row:
+                        result[name + ' trong file'] = calendar_row.iloc[0][name]
+            if latest_issue_value is not None and latest_issue_value[0] == target - 1:
+                value = latest_issue_value[1]
+                result[ISSUE_VALUE] = value
+                prior = prepared[ENERGY].get(target - 13)
+                if pd.isna(archive[ESTIMATE]) and pd.notna(prior) and prior > 0:
+                    result[FILE_BASELINE] = value * result['Cùng kỳ năm trước'] / prior
+            rows.append(result)
         except ValueError as exc:
             unavailable.append({'Tháng đích': str(target), 'Lý do': str(exc)})
     return pd.DataFrame(rows), pd.DataFrame(unavailable)
@@ -199,7 +231,7 @@ def run_forecasts(history, targets, snapshots, holidays_map, holiday_dates, outa
 
 @st.cache_data(show_spinner=False)
 def run_backtest(history, snapshots, n, holdout):
-    return backtest(history, snapshots, pd.DataFrame(DEFAULT_SPECIFIC_HOLIDAYS), n, holdout)
+    return backtest(history, snapshots, reference_holidays(history), n, holdout)
 
 
 def signature(*items):
@@ -556,12 +588,41 @@ with up1:
 with up2:
     f_input = st.file_uploader('🔮 File Dự Báo (Input)', type=['xlsx', 'xls'])
 
-df_train_main = load_monthly(f_train, True)
-df_input_main = load_monthly(f_input, False)
-f_snapshot = st.file_uploader('Bản lưu tại ngày 14 (Excel)', type=['xlsx', 'xls'], key='snapshot_input')
-st.caption('Lịch sử chỉ gồm điện thương phẩm đã chốt (kWh). Nếu chứa cả số ước, thêm cột Trạng thái với Chốt/Ước. '
-           'Tệp thứ ba chứa một dòng cho mỗi ngày phát hành. Số ước thuộc chính tháng phát hành; thời tiết và ngày tương đương kế hoạch thuộc tháng sau.')
-st.download_button('Tải mẫu Excel đầu vào', data=input_template(), file_name='mau_du_bao_ngay_14.xlsx')
+history_file = load_monthly(f_train, True)
+target_file = load_monthly(f_input, False)
+df_input_main = target_file
+df_train_main = history_file
+latest_issue_value = None
+if target_file is not None:
+    options = list(periods(target_file))
+    # Tệp nghiệp vụ thường chứa nhiều năm thời tiết và chỉ tháng cuối cần dự báo.
+    last_in_file = periods(history_file).max() if history_file is not None else None
+    future = [p for p in options if p > last_in_file] if last_in_file is not None else []
+    selected = st.multiselect('Tháng cần dự báo', options, default=future or [options[-1]],
+                              format_func=lambda p: p.strftime('%m/%Y'))
+    df_input_main = target_file.loc[periods(target_file).isin(selected)].copy() if selected else None
+if history_file is not None:
+    last = history_file.iloc[-1]
+    last_period = periods(history_file)[-1]
+    last_closed = last_period
+    if df_input_main is not None:
+        last_closed = min(last_closed, periods(df_input_main).max() - 2)
+        if ('Trạng thái' not in history_file and last_period + 1 in periods(target_file)
+                and last_closed == last_period):
+            # Dòng cuối có thể vẫn là số ước dù người dùng chọn kỳ xa hơn.
+            final = st.checkbox(f'Số thương phẩm tháng {last_period.strftime("%m/%Y")} đã chốt',
+                                value=False, key='latest_closed_' + signature(last_period, last[ENERGY]))
+            if not final:
+                last_closed = last_period - 1
+        if last_closed < last_period and last.get('Trạng thái') not in ('chốt', 'đã chốt'):
+            latest_issue_value = last_period, float(last[ENERGY])
+    df_train_main = closed_history(history_file, last_closed)
+    if df_train_main.empty:
+        st.warning('Chưa có tháng chốt trước kỳ phát hành đã chọn.')
+        df_train_main = None
+with st.expander('Bổ sung bản lưu ngày 14 nếu đã có'):
+    f_snapshot = st.file_uploader('Bản lưu tại ngày 14 (Excel)', type=['xlsx', 'xls'], key='snapshot_input')
+    st.caption('Tệp tùy chọn dùng để kiểm định các số ước và dự báo thời tiết đã lưu đúng ngày phát hành.')
 try:
     snapshots = snapshot_table(f_snapshot)
 except Exception as exc:
@@ -593,13 +654,27 @@ with tabs[1]:
             'nếu một tháng có ngày Lễ/Tết cụ thể, danh sách cụ thể thay thế số lượng tổng hợp tháng đó. '
             'Dòng chỉ có ghi chú không làm thay đổi loại ngày.')
 
+    references = reference_holidays(history_file, target_file,
+                                     years=[dt.date.today().year, st.session_state.get('visual_cal_year', dt.date.today().year)])
+    culture_rows = references.loc[references['Ghi chú'].eq('Ngày Văn hóa Việt Nam')]
+    # Bổ sung vào phiên cũ hoặc năm mới xem, giữ các tháng người dùng đã xác nhận.
+    known = st.session_state.get('culture_dates_seen', set())
     if 'holiday_dates_seed' not in st.session_state:
-        st.session_state['holiday_dates_seed'] = pd.DataFrame(DEFAULT_SPECIFIC_HOLIDAYS)
+        st.session_state['holiday_dates_seed'] = references.copy()
+    else:
+        existing = st.session_state['holiday_dates_seed']
+        confirmed = st.session_state.get('calendar_confirmed_months', set())
+        added = culture_rows.loc[~culture_rows['Ngày'].isin(known | set(existing['Ngày']))]
+        added = added.loc[[ (int(d[-4:]), 11) not in confirmed for d in added['Ngày'] ]]
+        if not added.empty:
+            st.session_state['holiday_dates_seed'] = pd.concat([existing, added], ignore_index=True)
+            st.session_state['cal_sync_ver'] = st.session_state.get('cal_sync_ver', 0) + 1
+    st.session_state['culture_dates_seen'] = known | set(culture_rows['Ngày'])
 
     btn_col1, btn_col2, btn_col3 = st.columns([2, 2, 2])
     with btn_col1:
-        if st.button('📥 Nạp lịch Lễ/Tết tham khảo (2023–2026)', use_container_width=True):
-            st.session_state['holiday_dates_seed'] = pd.DataFrame(DEFAULT_SPECIFIC_HOLIDAYS)
+        if st.button('📥 Nạp lại lịch Lễ/Tết tham khảo', use_container_width=True):
+            st.session_state['holiday_dates_seed'] = references.copy()
             st.session_state['calendar_confirmed_months'] = set()
             st.session_state['cal_sync_ver'] = st.session_state.get('cal_sync_ver', 0) + 1
             st.rerun()
@@ -709,6 +784,7 @@ with tabs[1]:
             try:
                 restored_rows, restored_outages, restored_months, restored_common, restored_k = load_calendar(calendar_import.getvalue())
                 st.session_state['holiday_dates_seed'] = restored_rows
+                st.session_state['culture_dates_seen'] = set()
                 st.session_state['custom_outage_Overrides'] = restored_outages
                 st.session_state['calendar_confirmed_months'] = restored_months
                 st.session_state['_pending_common_k'] = restored_common
@@ -747,7 +823,7 @@ with tabs[2]:
                                   forecast_input=df_input_main)
 
 # Tách khóa của dự báo với kiểm định để cấu hình/kết quả luôn đi cùng nhau.
-forecast_id = signature(df_train_main, df_input_main, snapshots, holidays_map, holiday_dates,
+forecast_id = signature(df_train_main, df_input_main, snapshots, latest_issue_value, holidays_map, holiday_dates,
                         outage_dates_map, k_default)
 if st.session_state.get('forecast_id') != forecast_id:
     st.session_state.pop('res_output', None)
@@ -756,14 +832,13 @@ if st.session_state.get('forecast_id') != forecast_id:
 
 with tabs[3]:
     st.subheader('Dự báo điện thương phẩm tháng n+1')
-    st.write('Phát hành ngày 14 tháng n. Dùng điện thương phẩm chốt đến hết n−1. '
-             'Mỗi dòng trong file dự báo là một kỳ phát hành riêng.')
+    st.write('Phát hành ngày 14 tháng n. Mô hình học từ các tháng đã chốt đến hết tháng n−1.')
     if df_train_main is None or df_input_main is None or snapshots is None:
         st.info('Cần tệp lịch sử đã chốt và tệp tháng đích hợp lệ.')
     elif st.button('Chạy dự báo', type='primary'):
         try:
             result, unavailable = run_forecasts(df_train_main, df_input_main, snapshots,
-                                                holidays_map, holiday_dates, outage_dates_map, k_default)
+                                                holidays_map, holiday_dates, outage_dates_map, k_default, latest_issue_value)
             st.session_state.unavailable = unavailable
             if not result.empty:
                 st.session_state.res_output = result
@@ -775,10 +850,32 @@ with tabs[3]:
         st.dataframe(unavailable, hide_index=True)
     if 'res_output' in st.session_state:
         res = st.session_state.res_output
-        st.dataframe(res, hide_index=True)
-        if res[EST_MODEL].isna().any():
-            st.caption('Nhánh dùng số ước cần bản ước đúng ngày 14 của kỳ đang chạy và ít nhất 12 kỳ huấn luyện có tín hiệu ước. Ô trống biểu thị thiếu điều kiện.')
-        st.caption('Cột XGBoost là xu hướng tuyến tính + XGBoost học phần dư. Mốc “Tháng chốt cuối” ghi dữ liệu thực sự có trong tệp.')
+        if len(res) == 1:
+            row = res.iloc[0]
+            label = f"{int(row['Tháng']):02d}/{int(row['Năm'])}"
+            cards = st.columns(2 if pd.notna(row.get(FILE_FORECAST)) else 1)
+            cards[0].metric(f'Dự báo Hybrid tháng {label} · kỳ ngày 14',
+                            f"{row[HYBRID]:,.0f} kWh".replace(',', '.'))
+            if pd.notna(row.get(FILE_FORECAST)):
+                cards[1].metric(f'Dự báo Hybrid tháng {label} · thời tiết trong file',
+                                f"{row[FILE_FORECAST]:,.0f} kWh".replace(',', '.'))
+                st.caption('Cột theo file dùng thời tiết đã nhập cho tháng đích. Ngày lưu của các giá trị này chưa được xác minh.')
+            st.caption(f"Học từ {int(row['Số tháng học'])} tháng chốt đến {row['Tháng chốt cuối']}. "
+                       f"Thời tiết cho dự báo kỳ ngày 14: {row['Nguồn thời tiết']}.")
+        main_cols = [c for c in ['Năm', 'Tháng', HYBRID, FILE_FORECAST, 'Random Forest', 'Neural Network'] if c in res]
+        comparison = res[main_cols].rename(columns={HYBRID:'XGBoost hybrid (kWh)'})
+        comparison = comparison.round({c: 0 for c in comparison.columns[2:]})
+        st.dataframe(comparison, hide_index=True, column_config={
+            name: st.column_config.NumberColumn(format='localized', step=1)
+            for name in comparison.columns[2:]})
+        with st.expander('Số tháng phát hành, phương án đối chiếu và chi tiết đầu vào'):
+            if ISSUE_VALUE in res:
+                st.caption('Sản lượng tháng phát hành đọc từ dòng cuối file lịch sử. '
+                           'Phương án đối chiếu nhân số này với tỷ lệ chuyển tháng cùng kỳ năm trước. '
+                           'Chỉ có bản lưu đúng mốc mới được dùng để kiểm định tín hiệu ước.')
+            st.dataframe(res, hide_index=True)
+            if res[EST_MODEL].isna().any():
+                st.caption('Nhánh hybrid học thêm số ước cần ít nhất 12 kỳ học có số ước lưu ngày 14 và số ước của kỳ đang dự báo.')
 
 with tabs[4]:
     st.subheader('Kiểm định theo ngày phát hành')
@@ -824,7 +921,7 @@ with tabs[0]:
         res = st.session_state.res_output
         st.dataframe(res[['Năm', 'Tháng', ISSUE, 'Tháng chốt cuối', 'XGBoost', EST_BASE, EST_MODEL]], hide_index=True)
     else:
-        st.write('Nạp lịch sử và danh sách tháng dự báo. Có thể bổ sung bản lưu ngày 14 và hệ số ngày từ điện nhận/giao.')
+        st.write('Nạp hai file Excel của đơn vị, chọn tháng cần dự báo rồi mở tab Dự báo. Hệ số ngày có thể tính từ điện nhận/giao.')
     st.caption('Ví dụ kỳ 14/11 dự báo tháng 12. Tháng 10 là tháng chốt gần nhất. Số ước tháng 11 được lưu riêng để thử giá trị dự báo bổ sung.')
 
 with tabs[5]:

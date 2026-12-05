@@ -30,6 +30,16 @@ DEFAULT_HOLIDAYS = [
     {"Năm": 2027, "Tháng": 5, "Tết Âm": 0, "Lễ Nhỏ": 1},
 ]
 
+# Điều 2 Nghị quyết 28/2026/QH16, có hiệu lực ngày 01/07/2026.
+def culture_day_rows(years):
+    return [{'Ngày': f'24/11/{year}', 'Loại': 'Lễ', 'Ghi chú': 'Ngày Văn hóa Việt Nam'}
+            for year in sorted(set(years)) if year >= 2026]
+
+
+DEFAULT_HOLIDAYS.extend({'Năm': year, 'Tháng': 11, 'Tết Âm': 0, 'Lễ Nhỏ': 1}
+                        for year in (2026, 2027))
+DEFAULT_HOLIDAYS.sort(key=lambda row: (row['Năm'], row['Tháng']))
+
 DEFAULT_K = {"T2": 0.95, "T7": 0.94, "CN": 0.79,
              "Le": 0.56, "Tet": 0.40, "CatDien": 0.50}
 

@@ -123,6 +123,8 @@ def validate_monthly(raw: pd.DataFrame, *, history: bool, decimal: str = ".") ->
             return v
         series = pd.to_numeric(df[col].map(parse), errors="coerce")
         invalid = ~np.isfinite(series.astype(float))
+        if not history and col in (TEMP, HUMIDITY):
+            invalid &= df[col].notna()
         if invalid.any():
             rows = ", ".join(str(int(i) + 1) for i in np.flatnonzero(invalid)[:8])
             result.errors.append(f"Cột {col}: ô trống/không phải số hữu hạn tại dòng dữ liệu {rows}.")
@@ -150,9 +152,9 @@ def validate_monthly(raw: pd.DataFrame, *, history: bool, decimal: str = ".") ->
         result.errors.append("Số ngày cắt điện tương đương phải từ 0 đến số ngày của tháng.")
     if history and (df[ENERGY] < 0).any():
         result.errors.append("Điện thương phẩm lịch sử không được âm.")
-    if TEMP in df and not df[TEMP].between(-50, 60).all():
+    if TEMP in df and not df[TEMP].dropna().between(-50, 60).all():
         result.errors.append("Nhiệt độ TB phải dùng °C, trong khoảng kiểm tra −50 đến 60.")
-    if HUMIDITY in df and not df[HUMIDITY].between(0, 100).all():
+    if HUMIDITY in df and not df[HUMIDITY].dropna().between(0, 100).all():
         result.errors.append("Độ ẩm phải dùng %, trong khoảng 0–100.")
     if HUMIDITY in df and df[HUMIDITY].le(1).all():
         result.warnings.append("Độ ẩm toàn bộ ≤ 1: kiểm tra xem dữ liệu đang dùng tỷ lệ 0–1 thay cho %.")

@@ -84,7 +84,14 @@ def add_signals(grid, hist, snapshots):
     return grid
 
 
-def forecast_one(prepared, target, snapshots, calendar_row, seed=42):
+def closed_history(history, last_closed):
+    mask = periods(history) <= last_closed
+    if 'Trạng thái' in history:
+        mask &= history['Trạng thái'].isin(['chốt', 'đã chốt']).to_numpy()
+    return history.loc[mask].copy()
+
+
+def forecast_one(prepared, target, snapshots, calendar_row, seed=42, *, use_file_weather=False):
     issue = issue_for(target)
     train = prepared.loc[prepared.index <= target - 2].copy()
     if target - 2 not in train.index:
@@ -103,7 +110,10 @@ def forecast_one(prepared, target, snapshots, calendar_row, seed=42):
             current = current.drop(columns=name, errors='ignore')
             continue
         val = snap[forecast_name]
-        if pd.isna(val):
+        if pd.isna(val) and use_file_weather and pd.notna(current.iloc[0].get(name)):
+            val = current.iloc[0][name]
+            weather_source.append(name + ' từ file dự báo (chưa xác minh ngày lưu)')
+        elif pd.isna(val):
             same_month = train.loc[train['Tháng'] == target.month, name].dropna()
             if same_month.empty:
                 raise ValueError(f'{target}: thiếu {name} của cùng tháng trong lịch sử.')
