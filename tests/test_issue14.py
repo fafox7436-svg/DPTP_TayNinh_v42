@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 from openpyxl import load_workbook
 
-from forecast.config import DEFAULT_K, ENERGY, ESTIMATE, ISSUE, EST_MODEL, MODELS, PLAN_DAYS, SNAP_COLS
+from forecast.config import DEFAULT_K, ENERGY, ESTIMATE, ISSUE, EST_MODEL, HYBRID, RF_HYBRID, NEURAL, LAG_MODEL, MODELS, PLAN_DAYS, SNAP_COLS
 from forecast.data import tao_dac_trung
 from forecast.evaluation import backtest, metrics
 from forecast.issued import forecast_one, issue_for, prepare_history, read_snapshots
@@ -44,16 +44,18 @@ class IssuedTests(unittest.TestCase):
         changed = self.predict(contaminated, future)
         for model in MODELS:
             self.assertAlmostEqual(original[model], changed[model])
-        self.assertEqual(original['Cùng kỳ năm trước'], self.history.iloc[-13][ENERGY])
-        expected = self.raw.iloc[-1][ESTIMATE] * self.history.iloc[-13][ENERGY] / self.history.iloc[-14][ENERGY]
-        self.assertAlmostEqual(original['Số ước × tỷ lệ chuyển tháng cùng kỳ'], expected)
+        self.assertEqual(set(MODELS), {HYBRID, RF_HYBRID, NEURAL, LAG_MODEL, EST_MODEL})
+        for removed in ('Cùng kỳ năm trước', 'Xu hướng', 'XGBoost trên tổng kWh',
+                        'XGBoost trên kWh/ngày tương đương', 'XGBoost chưa tách xu hướng',
+                        'Số ước × tỷ lệ chuyển tháng cùng kỳ'):
+            self.assertNotIn(removed, original)
 
     def test_missing_estimate_keeps_only_eligible_branches(self):
         raw = self.raw.copy()
         raw.loc[raw.index[-1], ESTIMATE] = np.nan
         partial = self.predict(self.history, raw)
         self.assertTrue(np.isnan(partial[EST_MODEL]))
-        self.assertTrue(np.isfinite(partial['XGBoost']))
+        self.assertTrue(np.isfinite(partial[HYBRID]))
         self.assertTrue(np.isnan(self.predict(self.history, self.raw.iloc[[-1]])[EST_MODEL]))
 
     def test_frozen_days_scale_all_calendar_models(self):
@@ -61,7 +63,7 @@ class IssuedTests(unittest.TestCase):
         new = self.raw.copy()
         new.loc[new.index[-1], PLAN_DAYS] = 20.
         changed = self.predict(self.history, new)
-        self.assertAlmostEqual(changed['XGBoost'] / old['XGBoost'], 20. / old['Ngày tương đương'])
+        self.assertAlmostEqual(changed[HYBRID] / old[HYBRID], 20. / old['Ngày tương đương'])
         self.assertEqual(changed['Nguồn ngày tương đương'], 'Bản lưu ngày 14')
 
     def test_malformed_vintages_and_gaps(self):
@@ -86,10 +88,10 @@ class IssuedTests(unittest.TestCase):
         recorded = forecast_one(train, self.target, dated, self.calendar)
         self.assertIn('cùng tháng lịch sử', before['Nguồn thời tiết'])
         self.assertIn('từ file dự báo', after['Nguồn thời tiết'])
-        self.assertAlmostEqual(after['XGBoost'], recorded['XGBoost'])
+        self.assertAlmostEqual(after[HYBRID], recorded[HYBRID])
         changed = input_row.assign(**{'Nhiệt độ TB': 15.0})
-        self.assertEqual(forecast_one(train, self.target, dated, changed, use_file_weather=True)['XGBoost'],
-                         recorded['XGBoost'])
+        self.assertEqual(forecast_one(train, self.target, dated, changed, use_file_weather=True)[HYBRID],
+                         recorded[HYBRID])
 
     def test_closed_months_and_vietnam_culture_day(self):
         from forecast.config import culture_day_rows
@@ -110,6 +112,32 @@ class IssuedTests(unittest.TestCase):
 
         fallback = build_month_calendar(2026, 11, {(2026, 11): (0, 1)}, None, k_dict=DEFAULT_K)
         self.assertEqual(fallback.loc[fallback['Category'].eq('Le'), 'Ngày'].dt.day.tolist(), [24])
+
+    def test_estimate_accuracy_only_uses_closed_matching_issue_months(self):
+        from forecast.evaluation import estimate_pairs
+        archived = read_snapshots(self.raw)
+        observed = estimate_pairs(self.history, archived, self.target)
+        self.assertEqual(observed['Tháng phát hành'].iloc[-1], '2026-10')
+        self.assertEqual(len(observed), 46)
+        october = self.history.iloc[-3][ENERGY]
+        self.assertEqual(observed['Chốt tháng n (kWh)'].iloc[-1], october)
+        current_only = archived.loc[[issue_for(self.target)]]
+        self.assertTrue(estimate_pairs(self.history, current_only, self.target).empty)
+
+    def test_plots_keep_estimates_and_unknown_targets_separate_from_actuals(self):
+        from forecast.charts import ACTUAL, issue_figure, validation_figure
+        from forecast.issued import closed_history
+        row = self.predict(self.history, self.raw)
+        chart = issue_figure(closed_history(self.history, self.target - 2), self.target, row, row[ESTIMATE])
+        actual = next(t for t in chart.data if t.name == ACTUAL)
+        self.assertEqual(pd.Timestamp(actual.x[-1]).month, 10)
+        self.assertEqual(pd.Timestamp(chart.data[1].x[0]).month, 11)
+        self.assertEqual(pd.Timestamp(chart.data[2].x[0]).month, 12)
+        sample = pd.DataFrame({'Năm': [2026, 2026], 'Tháng': [9, 10], ACTUAL: [20e6, 30e6],
+                               HYBRID: [15e6, 40e6], EST_MODEL: [np.nan, np.nan]})
+        errors = validation_figure(sample, [HYBRID, EST_MODEL], errors=True)
+        self.assertEqual(len(errors.data), 1)
+        np.testing.assert_allclose(errors.data[0].y, [-5, 10])
 
     def test_test_window_embargo_and_paired_coverage(self):
         raw = self.raw.copy()
@@ -161,12 +189,13 @@ runpy.run_path('chay_web.py', run_name='__main__')
         next(b for b in app.button if b.label == 'Chạy dự báo').click().run(timeout=60)
         self.assertFalse(list(app.exception))
         self.assertIn('res_output', app.session_state)
+        self.assertEqual(len(app.get('plotly_chart')), 3)
         next(n for n in app.number_input if n.label == 'Tổng số tháng đánh giá cuối chuỗi').set_value(4).run(timeout=60)
         next(b for b in app.button if b.label == 'Chạy kiểm định').click().run(timeout=60)
         self.assertFalse(list(app.exception))
         self.assertIn('evaluation', app.session_state)
         archive = app.session_state['test_export']
-        self.assertTrue({'Ban_luu_14', 'Danh_gia', 'Du_bao_mo_hinh'}.issubset(load_workbook(BytesIO(archive)).sheetnames))
+        self.assertTrue({'Ban_luu_14', 'Danh_gia', 'Du_bao_mo_hinh', 'Kiem_tra_cuoi_Orange', 'Doi_chieu_bieu_do'}.issubset(load_workbook(BytesIO(archive)).sheetnames))
         restored = read_snapshots(pd.read_excel(BytesIO(archive), sheet_name='Ban_luu_14'))
         self.assertEqual(len(restored), 1)
         self.assertGreater(restored[PLAN_DAYS].iloc[0], 0)

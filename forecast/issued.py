@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 
 from .config import (DEFAULT_HOLIDAYS, DEFAULT_K, ENERGY, ISSUE, ESTIMATE, WEATHER,
-                     FUTURE_WEATHER, PLAN_DAYS, SNAP_COLS, EQ, LAGS, SIGNAL, SEASONAL, EST_BASE)
+                     FUTURE_WEATHER, PLAN_DAYS, SNAP_COLS, EQ, LAGS, SIGNAL)
 from .data import tao_dac_trung
 from .models import fit_models
 
@@ -125,11 +125,7 @@ def forecast_one(prepared, target, snapshots, calendar_row, seed=42, *, use_file
     calendar_days = float(current[EQ].iloc[0])
     if pd.notna(snap[PLAN_DAYS]):
         current[EQ] = float(snap[PLAN_DAYS])
-    predictions = fit_models(train, current, seed, compare=True)
-    same_year_ago = train[ENERGY].get(target - 12, np.nan)
-    previous_year_month = train[ENERGY].get(target - 13, np.nan)
-    estimate_baseline = (snap[ESTIMATE] * same_year_ago / previous_year_month
-                         if previous_year_month > 0 else np.nan)
+    predictions = fit_models(train, current, seed, with_issue_features=True)
     return {
         'Năm': target.year, 'Tháng': target.month, ISSUE: issue.date().isoformat(),
         'Tháng chốt cuối': str(train.index[-1]), 'Số tháng học': len(train),
@@ -137,5 +133,5 @@ def forecast_one(prepared, target, snapshots, calendar_row, seed=42, *, use_file
         'Nguồn thời tiết': ', '.join(weather_source) or 'Chỉ biến lịch',
         'Nguồn ngày tương đương': 'Bản lưu ngày 14' if pd.notna(snap[PLAN_DAYS]) else 'Lịch đầu vào',
         'Ngày tương đương lịch': calendar_days, 'Ngày tương đương': float(current[EQ].iloc[0]),
-        SEASONAL: same_year_ago, EST_BASE: estimate_baseline, **{name: float(value[0]) for name, value in predictions.items()}
+        **{name: float(value[0]) for name, value in predictions.items()}
     }

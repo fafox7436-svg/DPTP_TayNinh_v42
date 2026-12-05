@@ -9,11 +9,11 @@ from sklearn.neural_network import MLPRegressor
 from sklearn.preprocessing import StandardScaler
 from xgboost import XGBRegressor
 
-from .config import FEATURES, DAILY, RAW, DIRECT, EQ, EST_MODEL, HYBRID, LAGS, LAG_MODEL, SIGNAL, TREND
+from .config import FEATURES, EQ, EST_MODEL, HYBRID, RF_HYBRID, NEURAL, LAGS, LAG_MODEL, SIGNAL
 from .data import tao_dac_trung
 
 
-def fit_models(train, future, seed, compare=False):
+def fit_models(train, future, seed, with_issue_features=False):
     # Điểm vào chung cho dự báo thật và mọi mốc kiểm định.
     cols = [c for c in FEATURES if c in train and c in future and c != 'Bien_Ngoai_Sinh']
     x, xp = train[cols], future[cols]
@@ -42,15 +42,14 @@ def fit_models(train, future, seed, compare=False):
         return model.predict(future[features])
 
     log_predictions = {
-        'Neural Network': nn.predict(scaler.transform(xp)),
-        'Random Forest': baseline + rf.predict(xp),
-        HYBRID: baseline + boosted(cols, residual), TREND: baseline,
+        HYBRID: baseline + boosted(cols, residual),
+        NEURAL: nn.predict(scaler.transform(xp)),
+        RF_HYBRID: baseline + rf.predict(xp),
     }
-    if compare:
-        log_predictions[DIRECT] = boosted(cols, y)
+    if with_issue_features:
         with_lags = cols + LAGS
         log_predictions[LAG_MODEL] = baseline + boosted(with_lags, residual)
-        # XGBoost gère les données historiques manquantes. Aucun remplacement par le réalisé.
+        # Chỉ dùng số ước đã lưu tại kỳ phát hành.
         log_predictions[EST_MODEL] = np.full(len(future), np.nan)
         if train[SIGNAL].notna().sum() >= 12 and future[SIGNAL].notna().all():
             log_predictions[EST_MODEL] = baseline + boosted(with_lags + [SIGNAL], residual)
@@ -58,21 +57,17 @@ def fit_models(train, future, seed, compare=False):
     predictions = {}
     for name, log_value in log_predictions.items():
         values = np.expm1(log_value) * future[EQ].to_numpy()
-        if not (compare and name == EST_MODEL and np.isnan(log_value).all()) and not np.isfinite(values).all():
+        if not (with_issue_features and name == EST_MODEL and np.isnan(log_value).all()) and not np.isfinite(values).all():
             raise ValueError(f'{name}: dự báo vượt miền số hữu hạn.')
         predictions[name] = np.maximum(values, 0)
-    if compare:
-        volume = train['Tổng thương phẩm'].to_numpy()
-        predictions[RAW] = np.maximum(0, boosted(cols, volume))
-        predictions[DAILY] = np.maximum(0, boosted(cols, volume / train[EQ]) * future[EQ].to_numpy())
     return predictions
 
 
 def chay_mo_hinh_goc(df_train, df_input, holidays_map, k_dict, seed=42,
                      holiday_dates=None, outage_dates_map=None):
-    """Giao diện tương thích cho các mã gọi bốn chuỗi dự báo."""
+    """Các chuỗi Neural theo hệ số k, Random Forest và XGBoost học phần dư."""
     train = tao_dac_trung(df_train.copy(), holidays_map, holiday_dates, outage_dates_map, k_dict)
     future = tao_dac_trung(df_input.copy(), holidays_map, holiday_dates, outage_dates_map, k_dict)
     result = fit_models(train, future, seed)
     return tuple(pd.Series(result[m], index=future.index)
-                 for m in ('Neural Network', 'Random Forest', 'XGBoost', 'Xu hướng'))
+                 for m in (NEURAL, RF_HYBRID, HYBRID))
