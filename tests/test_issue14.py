@@ -111,6 +111,27 @@ class IssuedTests(unittest.TestCase):
         fallback = build_month_calendar(2026, 11, {(2026, 11): (0, 1)}, None, k_dict=DEFAULT_K)
         self.assertEqual(fallback.loc[fallback['Category'].eq('Le'), 'Ngày'].dt.day.tolist(), [24])
 
+    def test_estimate_accuracy_only_uses_closed_matching_issue_months(self):
+        from forecast.evaluation import estimate_pairs
+        archived = read_snapshots(self.raw)
+        observed = estimate_pairs(self.history, archived, self.target)
+        self.assertEqual(observed['Tháng phát hành'].iloc[-1], '2026-10')
+        self.assertEqual(len(observed), 46)
+        october = self.history.iloc[-3][ENERGY]
+        self.assertEqual(observed['Chốt tháng n (kWh)'].iloc[-1], october)
+        current_only = archived.loc[[issue_for(self.target)]]
+        self.assertTrue(estimate_pairs(self.history, current_only, self.target).empty)
+
+    def test_post_close_transfer_diagnostic_has_own_target_and_zero_handling(self):
+        from forecast.evaluation import transfer_diagnostic
+        targets = pd.period_range('2026-11',periods=2,freq='M')
+        values = self.history[ENERGY]
+        diagnostic = transfer_diagnostic(self.history, targets)
+        self.assertAlmostEqual(diagnostic.iloc[-1,2], values.iloc[-2]*values.iloc[-13]/values.iloc[-14])
+        missing = self.history.copy()
+        missing.loc[missing.index[-14], ENERGY] = 0
+        self.assertEqual(transfer_diagnostic(missing, targets)['Tháng đích'].tolist(), ['2026-11'])
+
     def test_test_window_embargo_and_paired_coverage(self):
         raw = self.raw.copy()
         raw.loc[raw.index[-1], ESTIMATE] = np.nan

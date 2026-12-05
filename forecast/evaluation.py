@@ -2,9 +2,9 @@
 import numpy as np
 import pandas as pd
 
-from .config import DEFAULT_K, ENERGY, EST_MODEL, EST_BASE, MODELS, SEASONAL
+from .config import DEFAULT_K, ENERGY, ESTIMATE, EST_MODEL, EST_BASE, MODELS, SEASONAL
 from .data import tao_dac_trung
-from .issued import HOLIDAY_COUNTS, forecast_one, prepare_history
+from .issued import HOLIDAY_COUNTS, forecast_one, periods, prepare_history
 
 
 def metrics(actual, pred):
@@ -66,3 +66,26 @@ def backtest(history, snapshots, default_holidays, n_months, test_months):
         rows.append(row)
     detail = pd.DataFrame(rows)
     return summarize(detail), detail
+
+
+def estimate_pairs(history, snapshots, target):
+    """Ghép đúng tháng phát hành với số chốt có tại ngày dự báo target."""
+    closed = history.loc[periods(history) <= target - 2]
+    actual = closed.set_index(periods(closed))[ENERGY].rename('Chốt tháng n (kWh)')
+    estimate = snapshots[ESTIMATE].dropna().copy()
+    estimate.index = estimate.index.to_period('M')
+    paired = pd.concat([estimate.rename('Ước ngày 14 (kWh)'), actual], axis=1, join='inner').dropna().sort_index()
+    paired['Sai lệch ước − chốt (kWh)'] = paired['Ước ngày 14 (kWh)'] - paired['Chốt tháng n (kWh)']
+    paired.insert(0, 'Tháng phát hành', paired.index.astype(str))
+    return paired.reset_index(drop=True)
+
+
+def transfer_diagnostic(history, targets):
+    """Phép thử sau khi chốt tháng n, tách khỏi mọi dự báo phát hành."""
+    actual = history.set_index(periods(history))[ENERGY]
+    def at(lag):
+        return actual.reindex(targets - lag).to_numpy(float)
+    denominator = at(13)
+    ratio = np.divide(at(12), denominator, out=np.full(len(targets), np.nan), where=denominator > 0)
+    return pd.DataFrame({'Tháng đích': targets.astype(str), 'Chốt tháng n+1 (kWh)': at(0),
+                         'Đối chiếu dùng số chốt tháng n (kWh)': at(1) * ratio}).dropna()
