@@ -189,6 +189,11 @@ def build_month_calendar(year: int, month: int, holidays_map: dict | None = None
         holiday_mode = "exact"
     else:
         tet, le = (holidays_map or {}).get((year, month), (0, 0))
+        if month == 11 and year >= 2026 and le > 0:
+            # Một ngày lễ của tháng đã có ngày cụ thể theo Nghị quyết 28/2026/QH16.
+            day = cal["Ngày"].dt.day.eq(24)
+            cal.loc[day, ["Category", "Nguon_Phan_Loai"]] = ["Le", "Ngày Văn hóa Việt Nam"]
+            le -= 1
         cal = _assign_legacy_holidays(cal, tet, le)
         holiday_mode = "legacy"
 

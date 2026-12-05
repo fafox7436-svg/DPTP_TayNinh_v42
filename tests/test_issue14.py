@@ -75,6 +75,42 @@ class IssuedTests(unittest.TestCase):
             prepare_history(self.history.drop(11), None)
         self.assertEqual(issue_for(pd.Period('2027-01', freq='M')), pd.Timestamp('2026-12-14'))
 
+    def test_file_weather_scenario_and_archive_precedence(self):
+        train = prepare_history(self.history, None)
+        archive = read_snapshots()
+        input_row = self.calendar.assign(**{'Nhiệt độ TB': 31.5, 'Độ ẩm': 92.0})
+        before = forecast_one(train, self.target, archive, input_row)
+        after = forecast_one(train, self.target, archive, input_row, use_file_weather=True)
+        dated = read_snapshots(pd.DataFrame([{ISSUE: issue_for(self.target),
+                                               'Nhiệt độ dự báo': 31.5, 'Độ ẩm dự báo': 92.0}]))
+        recorded = forecast_one(train, self.target, dated, self.calendar)
+        self.assertIn('cùng tháng lịch sử', before['Nguồn thời tiết'])
+        self.assertIn('từ file dự báo', after['Nguồn thời tiết'])
+        self.assertAlmostEqual(after['XGBoost'], recorded['XGBoost'])
+        changed = input_row.assign(**{'Nhiệt độ TB': 15.0})
+        self.assertEqual(forecast_one(train, self.target, dated, changed, use_file_weather=True)['XGBoost'],
+                         recorded['XGBoost'])
+
+    def test_closed_months_and_vietnam_culture_day(self):
+        from forecast.config import culture_day_rows
+        from forecast.calendar_utils import build_month_calendar
+        from forecast.issued import closed_history
+        history = self.history.copy()
+        history['Trạng thái'] = 'chốt'
+        history.loc[history.index[-2], 'Trạng thái'] = 'ước'
+        eligible = closed_history(history, self.target - 2)
+        self.assertEqual(len(eligible), 46)
+        self.assertNotIn(history.index[-2], closed_history(history, self.target).index)
+        holidays = pd.DataFrame(culture_day_rows([2025, 2026, 2027, 2026]))
+        self.assertEqual(holidays['Ngày'].tolist(), ['24/11/2026', '24/11/2027'])
+        for year, category in [(2025, 'T2'), (2026, 'Le'), (2027, 'Le')]:
+            cal = build_month_calendar(year, 11, {}, holidays, k_dict=DEFAULT_K)
+            self.assertEqual(cal.loc[cal['Ngày'].dt.day.eq(24), 'Category'].item(), category)
+            self.assertEqual(cal['Category'].eq('Le').sum(), int(year >= 2026))
+
+        fallback = build_month_calendar(2026, 11, {(2026, 11): (0, 1)}, None, k_dict=DEFAULT_K)
+        self.assertEqual(fallback.loc[fallback['Category'].eq('Le'), 'Ngày'].dt.day.tolist(), [24])
+
     def test_test_window_embargo_and_paired_coverage(self):
         raw = self.raw.copy()
         raw.loc[raw.index[-1], ESTIMATE] = np.nan
