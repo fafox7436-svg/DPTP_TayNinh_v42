@@ -212,6 +212,7 @@ runpy.run_path('chay_web.py', run_name='__main__')
 """
         app = AppTest.from_string(script).run(timeout=60)
         self.assertFalse(list(app.exception))
+        next(r for r in app.radio if r.label.startswith('Trạng thái sản lượng')).set_value('chốt').run(timeout=60)
         next(b for b in app.button if b.label == 'Chạy dự báo').click().run(timeout=60)
         self.assertFalse(list(app.exception))
         self.assertIn('res_output', app.session_state)
@@ -232,10 +233,19 @@ runpy.run_path('chay_web.py', run_name='__main__')
         pd.testing.assert_frame_equal(detail, app.session_state['evaluation'][1])
         self.assertEqual(len(app.get('plotly_chart')), 5)
         archive = app.session_state['test_export']
-        self.assertTrue({'Ban_luu_14', 'Danh_gia', 'Du_bao_mo_hinh', 'Kiem_tra_cuoi_Orange', 'Doi_chieu_bieu_do'}.issubset(load_workbook(BytesIO(archive)).sheetnames))
-        final = pd.read_excel(BytesIO(archive), sheet_name='Kiem_tra_cuoi_Orange')
-        self.assertTrue(set(MODELS).issubset(final.columns))
-        self.assertEqual(len(final), int((detail['Giai đoạn'] == 'Kiểm tra cuối').sum()))
-        restored = read_snapshots(pd.read_excel(BytesIO(archive), sheet_name='Ban_luu_14'))
-        self.assertEqual(len(restored), 1)
-        self.assertGreater(restored[PLAN_DAYS].iloc[0], 0)
+        from forecast.period_report import archived_report_rows
+        from openpyxl.utils.cell import range_boundaries
+        book = load_workbook(BytesIO(archive))
+        self.assertEqual(book.sheetnames, ['Báo cáo', 'Số liệu'])
+        self.assertEqual(len(book['Báo cáo']._charts), 2)
+        data = book['Số liệu']
+        self.assertTrue({'Du_bao_mo_hinh', 'Ban_luu_14', 'Danh_gia', 'Kiem_tra_cuoi_Orange',
+                         'Doi_chieu_bieu_do', 'Duong_du_bao'}.issubset(data.tables))
+        c1, r1, c2, r2 = range_boundaries(data.tables['Kiem_tra_cuoi_Orange'].ref)
+        self.assertTrue(set(MODELS).issubset(data.cell(r1, c).value for c in range(c1, c2+1)))
+        self.assertEqual(r2-r1, int((detail['Giai đoạn'] == 'Kiểm tra cuối').sum()))
+        with pd.ExcelFile(BytesIO(archive)) as upload:
+            restored = archived_report_rows(upload)
+        self.assertEqual(len(restored), 28)
+        self.assertEqual(restored[ESTIMATE].iloc[-1], 51027)
+        self.assertTrue(restored[PLAN_DAYS].isna().all())
