@@ -215,8 +215,18 @@ def reference_holidays(*frames, years=()):
     return pd.DataFrame(DEFAULT_SPECIFIC_HOLIDAYS + culture_day_rows(chosen))
 
 
+# Streamlit's data cache hashes the wrapper and its arguments, not imported model code.
+MODEL_COLUMNS = tuple(MODELS)
+
+
+def require_model_columns(frame, model_columns):
+    missing = [name for name in model_columns if name not in frame.columns]
+    if missing:
+        raise ValueError('Kết quả tính thiếu cột mô hình: ' + ', '.join(missing))
+
+
 @st.cache_data(show_spinner=False)
-def run_forecasts(history, targets, snapshots, holidays_map, holiday_dates, outages, k, latest_issue_value):
+def run_forecasts(history, targets, snapshots, holidays_map, holiday_dates, outages, k, latest_issue_value, model_columns):
     prepared = prepare_history(history, reference_holidays(history))
     calendars = tao_dac_trung(targets, holidays_map, holiday_dates, outages, k)
     rows, unavailable = [], []
@@ -241,17 +251,24 @@ def run_forecasts(history, targets, snapshots, holidays_map, holiday_dates, outa
             rows.append(result)
         except ValueError as exc:
             unavailable.append({'Tháng đích': str(target), 'Lý do': str(exc)})
-    return pd.DataFrame(rows), pd.DataFrame(unavailable)
+    result = pd.DataFrame(rows)
+    if not result.empty:
+        require_model_columns(result, model_columns)
+    return result, pd.DataFrame(unavailable)
 
 
 @st.cache_data(show_spinner=False)
-def run_backtest(history, snapshots, n, holdout):
-    return backtest(history, snapshots, reference_holidays(history), n, holdout)
+def run_backtest(history, snapshots, n, holdout, model_columns):
+    scores, detail = backtest(history, snapshots, reference_holidays(history), n, holdout)
+    require_model_columns(detail, model_columns)
+    return scores, detail
 
 
 @st.cache_data(show_spinner=False)
-def recent_validation(closed, snapshots, months):
-    return replay_months(closed, snapshots, reference_holidays(closed), months)
+def recent_validation(closed, snapshots, months, model_columns):
+    detail = replay_months(closed, snapshots, reference_holidays(closed), months)
+    require_model_columns(detail, model_columns)
+    return detail
 
 
 def show_figure(figure, key):
@@ -849,22 +866,27 @@ with tabs[2]:
                                   forecast_input=df_input_main)
 
 # Tách khóa của dự báo với kiểm định để cấu hình/kết quả luôn đi cùng nhau.
-forecast_id = signature(tuple(MODELS), df_train_main, df_input_main, snapshots, latest_issue_value, holidays_map, holiday_dates,
+forecast_id = signature(MODEL_COLUMNS, df_train_main, df_input_main, snapshots, latest_issue_value, holidays_map, holiday_dates,
                         outage_dates_map, k_default)
 if st.session_state.get('forecast_id') != forecast_id:
     st.session_state.pop('res_output', None)
     st.session_state.pop('unavailable', None)
     st.session_state['forecast_id'] = forecast_id
 
+previous_forecast = st.session_state.get('res_output')
+refresh_forecast = previous_forecast is not None and not set(MODEL_COLUMNS).issubset(previous_forecast.columns)
+if refresh_forecast:
+    st.session_state.pop('res_output', None)
+
 with tabs[3]:
     st.subheader('Dự báo điện thương phẩm tháng n+1')
     st.write('Phát hành ngày 14 tháng n. Mô hình học từ các tháng đã chốt đến hết tháng n−1.')
     if df_train_main is None or df_input_main is None or snapshots is None:
         st.info('Cần tệp lịch sử đã chốt và tệp tháng đích hợp lệ.')
-    elif st.button('Chạy dự báo', type='primary'):
+    elif st.button('Chạy dự báo', type='primary') or refresh_forecast:
         try:
             result, unavailable = run_forecasts(df_train_main, df_input_main, snapshots,
-                                                holidays_map, holiday_dates, outage_dates_map, k_default, latest_issue_value)
+                                                holidays_map, holiday_dates, outage_dates_map, k_default, latest_issue_value, MODEL_COLUMNS)
             st.session_state.unavailable = unavailable
             if not result.empty:
                 st.session_state.res_output = result
@@ -905,7 +927,7 @@ with tabs[3]:
         if n_recent > 0:
             try:
                 with st.spinner('Đang tái lập các kỳ dự báo đã có số chốt...'):
-                    visual_detail = recent_validation(closed, snapshots, n_recent)
+                    visual_detail = recent_validation(closed, snapshots, n_recent, MODEL_COLUMNS)
             except ValueError as exc:
                 st.warning(f'Chưa dựng được đồ thị kiểm định. {exc}')
         if not visual_detail.empty:
@@ -978,13 +1000,17 @@ with tabs[4]:
     else:
         n = int(st.number_input('Tổng số tháng đánh giá cuối chuỗi', 3, available, min(24, available)))
         holdout = int(st.number_input('Số tháng dành cho kiểm tra cuối', 1, n - 2, min(6, max(1, (n - 1) // 2))))
-    eval_id = signature(tuple(MODELS), df_train_main, snapshots, n, holdout)
+    eval_id = signature(MODEL_COLUMNS, df_train_main, snapshots, n, holdout)
     if st.session_state.get('eval_id') != eval_id:
         st.session_state.pop('evaluation', None)
         st.session_state['eval_id'] = eval_id
-    if n and st.button('Chạy kiểm định'):
+    previous_evaluation = st.session_state.get('evaluation')
+    refresh_evaluation = previous_evaluation is not None and not set(MODEL_COLUMNS).issubset(previous_evaluation[1].columns)
+    if refresh_evaluation:
+        st.session_state.pop('evaluation', None)
+    if n and (st.button('Chạy kiểm định') or refresh_evaluation):
         try:
-            st.session_state.evaluation = run_backtest(df_train_main, snapshots, n, holdout)
+            st.session_state.evaluation = run_backtest(df_train_main, snapshots, n, holdout, MODEL_COLUMNS)
         except ValueError as exc:
             st.error(str(exc))
     if 'evaluation' in st.session_state:

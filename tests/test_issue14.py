@@ -135,7 +135,7 @@ class IssuedTests(unittest.TestCase):
         self.assertEqual(pd.Timestamp(chart.data[2].x[0]).month, 12)
         sample = pd.DataFrame({'Năm': [2026, 2026], 'Tháng': [9, 10], ACTUAL: [20e6, 30e6],
                                HYBRID: [15e6, 40e6], EST_MODEL: [np.nan, np.nan]})
-        errors = validation_figure(sample, [HYBRID, EST_MODEL], errors=True)
+        errors = validation_figure(sample, [HYBRID, EST_MODEL, NEURAL], errors=True)
         self.assertEqual(len(errors.data), 1)
         np.testing.assert_allclose(errors.data[0].y, [-5, 10])
 
@@ -194,8 +194,22 @@ runpy.run_path('chay_web.py', run_name='__main__')
         next(b for b in app.button if b.label == 'Chạy kiểm định').click().run(timeout=60)
         self.assertFalse(list(app.exception))
         self.assertIn('evaluation', app.session_state)
+        # Preserve the current input signatures but simulate a session holding pre-rename tables.
+        scores, detail = app.session_state['evaluation']
+        old_names = {HYBRID: 'XGBoost', NEURAL: 'Neural Network', RF_HYBRID: 'Random Forest'}
+        app.session_state['evaluation'] = scores, detail.rename(columns=old_names)
+        app.session_state['res_output'] = app.session_state['res_output'].rename(columns=old_names)
+        app.run(timeout=60)
+        self.assertFalse(list(app.exception), [e.message for e in app.exception])
+        self.assertFalse(list(app.error), [e.value for e in app.error])
+        self.assertTrue(set(MODELS).issubset(app.session_state['res_output'].columns))
+        pd.testing.assert_frame_equal(detail, app.session_state['evaluation'][1])
+        self.assertEqual(len(app.get('plotly_chart')), 4)
         archive = app.session_state['test_export']
         self.assertTrue({'Ban_luu_14', 'Danh_gia', 'Du_bao_mo_hinh', 'Kiem_tra_cuoi_Orange', 'Doi_chieu_bieu_do'}.issubset(load_workbook(BytesIO(archive)).sheetnames))
+        final = pd.read_excel(BytesIO(archive), sheet_name='Kiem_tra_cuoi_Orange')
+        self.assertTrue(set(MODELS).issubset(final.columns))
+        self.assertEqual(len(final), int((detail['Giai đoạn'] == 'Kiểm tra cuối').sum()))
         restored = read_snapshots(pd.read_excel(BytesIO(archive), sheet_name='Ban_luu_14'))
         self.assertEqual(len(restored), 1)
         self.assertGreater(restored[PLAN_DAYS].iloc[0], 0)
