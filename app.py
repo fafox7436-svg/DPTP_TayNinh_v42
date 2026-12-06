@@ -24,9 +24,10 @@ from forecast.calendar_utils import (
 )
 from forecast.config import (DEFAULT_HOLIDAYS, DEFAULT_K, ENERGY, ESTIMATE, EST_MODEL,
                              FUTURE_WEATHER, HYBRID, ISSUE, LAG_MODEL, MODELS, PLAN_DAYS, WEATHER, culture_day_rows)
-from forecast.charts import ACTUAL, daily_energy_figure, issue_figure, validation_figure
+from forecast.monthly_charts import ACTUAL, daily_energy_figure, issue_figure, validation_figure
 from forecast.data import tao_dac_trung
-from forecast.evaluation import backtest, estimate_pairs, metrics as error_metrics, replay_months
+from forecast.evaluation import backtest, estimate_pairs, metrics as error_metrics
+from forecast.replay import replay_months
 from forecast.issued import closed_history, forecast_one, issue_for, periods, prepare_history, read_snapshots
 
 warnings.filterwarnings('ignore', category=FutureWarning)
