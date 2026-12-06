@@ -125,11 +125,11 @@ class IssuedTests(unittest.TestCase):
         self.assertTrue(estimate_pairs(self.history, current_only, self.target).empty)
 
     def test_plots_keep_estimates_and_unknown_targets_separate_from_actuals(self):
-        from forecast.charts import ACTUAL, issue_figure, validation_figure
+        from forecast.charts import ACTUAL, ACTUAL_LABEL, issue_figure, validation_figure
         from forecast.issued import closed_history
         row = self.predict(self.history, self.raw)
         chart = issue_figure(closed_history(self.history, self.target - 2), self.target, row, row[ESTIMATE])
-        actual = next(t for t in chart.data if t.name == ACTUAL)
+        actual = next(t for t in chart.data if t.name == ACTUAL_LABEL)
         self.assertEqual(pd.Timestamp(actual.x[-1]).month, 10)
         self.assertEqual(pd.Timestamp(chart.data[1].x[0]).month, 11)
         self.assertEqual(pd.Timestamp(chart.data[2].x[0]).month, 12)
@@ -138,6 +138,32 @@ class IssuedTests(unittest.TestCase):
         errors = validation_figure(sample, [HYBRID, EST_MODEL, NEURAL], errors=True)
         self.assertEqual(len(errors.data), 1)
         np.testing.assert_allclose(errors.data[0].y, [-5, 10])
+
+    def test_replayed_lines_cross_issue_month_without_using_its_settlement(self):
+        from forecast.charts import ACTUAL, ACTUAL_LABEL, daily_energy_figure, issue_figure
+        from forecast.evaluation import replay_months
+        from forecast.issued import closed_history
+        archive = read_snapshots()
+        until_oct = closed_history(self.history, self.target - 2)
+        until_nov = closed_history(self.history, self.target - 1)
+        prior = replay_months(until_oct, archive, None, 3, end=self.target - 1)
+        updated = replay_months(until_nov, archive, None, 3, end=self.target - 1)
+        self.assertTrue(pd.isna(prior.iloc[-1][ACTUAL]))
+        self.assertEqual(updated.iloc[-1][ACTUAL], until_nov.iloc[-1][ENERGY])
+        pd.testing.assert_frame_equal(prior[MODELS], updated[MODELS])
+        row = self.predict(until_nov, self.raw)
+        chart = issue_figure(until_nov, self.target, row, row[ESTIMATE], updated, estimate_archived=True)
+        traces = {t.name: t for t in chart.data}
+        self.assertEqual(traces[ACTUAL_LABEL].x[-1], '2026-11-01')
+        for name in (HYBRID, RF_HYBRID, NEURAL, LAG_MODEL):
+            self.assertEqual(traces[name].mode, 'lines+markers')
+            self.assertEqual(list(traces[name].x[-2:]), ['2026-11-01', '2026-12-01'])
+            self.assertAlmostEqual(traces[name].y[-1], row[name] / 1e6)
+        heat = daily_energy_figure(until_nov).data[0]
+        self.assertAlmostEqual(heat.z[-1][10], until_nov.iloc[-1][ENERGY] / 30e6)
+        self.assertIsNone(heat.z[-1][11])
+        leap_feb = until_nov[(until_nov['Năm'] == 2024) & (until_nov['Tháng'] == 2)]
+        self.assertAlmostEqual(heat.z[1][1], leap_feb[ENERGY].item() / 29e6)
 
     def test_test_window_embargo_and_paired_coverage(self):
         raw = self.raw.copy()
@@ -189,7 +215,7 @@ runpy.run_path('chay_web.py', run_name='__main__')
         next(b for b in app.button if b.label == 'Chạy dự báo').click().run(timeout=60)
         self.assertFalse(list(app.exception))
         self.assertIn('res_output', app.session_state)
-        self.assertEqual(len(app.get('plotly_chart')), 3)
+        self.assertEqual(len(app.get('plotly_chart')), 4)
         next(n for n in app.number_input if n.label == 'Tổng số tháng đánh giá cuối chuỗi').set_value(4).run(timeout=60)
         next(b for b in app.button if b.label == 'Chạy kiểm định').click().run(timeout=60)
         self.assertFalse(list(app.exception))
@@ -204,7 +230,7 @@ runpy.run_path('chay_web.py', run_name='__main__')
         self.assertFalse(list(app.error), [e.value for e in app.error])
         self.assertTrue(set(MODELS).issubset(app.session_state['res_output'].columns))
         pd.testing.assert_frame_equal(detail, app.session_state['evaluation'][1])
-        self.assertEqual(len(app.get('plotly_chart')), 4)
+        self.assertEqual(len(app.get('plotly_chart')), 5)
         archive = app.session_state['test_export']
         self.assertTrue({'Ban_luu_14', 'Danh_gia', 'Du_bao_mo_hinh', 'Kiem_tra_cuoi_Orange', 'Doi_chieu_bieu_do'}.issubset(load_workbook(BytesIO(archive)).sheetnames))
         final = pd.read_excel(BytesIO(archive), sheet_name='Kiem_tra_cuoi_Orange')

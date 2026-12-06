@@ -24,7 +24,7 @@ from forecast.calendar_utils import (
 )
 from forecast.config import (DEFAULT_HOLIDAYS, DEFAULT_K, ENERGY, ESTIMATE, EST_MODEL,
                              FUTURE_WEATHER, HYBRID, ISSUE, LAG_MODEL, MODELS, PLAN_DAYS, WEATHER, culture_day_rows)
-from forecast.charts import issue_figure, validation_figure
+from forecast.charts import ACTUAL, daily_energy_figure, issue_figure, validation_figure
 from forecast.data import tao_dac_trung
 from forecast.evaluation import backtest, estimate_pairs, metrics as error_metrics, replay_months
 from forecast.issued import closed_history, forecast_one, issue_for, periods, prepare_history, read_snapshots
@@ -227,7 +227,11 @@ def require_model_columns(frame, model_columns):
 
 @st.cache_data(show_spinner=False)
 def run_forecasts(history, targets, snapshots, holidays_map, holiday_dates, outages, k, latest_issue_value, model_columns):
-    prepared = prepare_history(history, reference_holidays(history))
+    training_history = closed_history(history, periods(targets).max() - 2)
+    if training_history.empty:
+        return pd.DataFrame(), pd.DataFrame([{'Tháng đích': str(t), 'Lý do': 'Chưa có số chốt trước kỳ phát hành.'}
+                                             for t in periods(targets)])
+    prepared = prepare_history(training_history, reference_holidays(training_history))
     calendars = tao_dac_trung(targets, holidays_map, holiday_dates, outages, k)
     rows, unavailable = [], []
     for idx, target in zip(calendars.index, periods(calendars)):
@@ -265,8 +269,8 @@ def run_backtest(history, snapshots, n, holdout, model_columns):
 
 
 @st.cache_data(show_spinner=False)
-def recent_validation(closed, snapshots, months, model_columns):
-    detail = replay_months(closed, snapshots, reference_holidays(closed), months)
+def recent_validation(closed, snapshots, months, end, model_columns):
+    detail = replay_months(closed, snapshots, reference_holidays(closed), months, end=end)
     require_model_columns(detail, model_columns)
     return detail
 
@@ -569,7 +573,7 @@ def render_interactive_day_marker(available_ym: list[tuple[int, int]],
 
 # ----------------------------- Header -----------------------------
 st.markdown('''<div class="hero"><h2>DỰ BÁO ĐIỆN THƯƠNG PHẨM TÂY NINH</h2>
-<p>Tác giả mã nguồn gốc: Lê Minh Trí · Dashboard dự báo, kiểm định và giải trình</p></div>''',
+<p>Tác giả mã nguồn gốc: Lê Minh Trí · Dự báo sản lượng và kiểm định mô hình</p></div>''',
             unsafe_allow_html=True)
 
 # Khởi tạo giá trị mặc định trong session_state cho 6 hệ số k để hỗ trợ cập nhật tự động từ file ngày
@@ -580,7 +584,7 @@ for _k_name, _k_val in st.session_state.pop('_pending_common_k', {}).items():
 
 with st.sidebar:
     st.header('⚙️ Cấu hình mô hình')
-    st.caption('Seed 42 cho dự báo và kiểm định.')
+    st.caption('Tham số khởi tạo ngẫu nhiên cố định ở 42 để tái lập kết quả.')
     st.divider()
     st.write('**Hệ số chung mặc định (k)**')
     st.caption('Để tính từ file điện nhận/giao: mở tab 🧮 Tính hệ số k, tải file, '
@@ -627,9 +631,9 @@ with st.sidebar:
 # Upload nằm cố định phía trên để mọi tab dùng chung.
 up1, up2 = st.columns(2)
 with up1:
-    f_train = st.file_uploader('📚 File Lịch Sử (Train)', type=['xlsx', 'xls'])
+    f_train = st.file_uploader('📚 Số liệu điện thương phẩm lịch sử (Excel)', type=['xlsx', 'xls'])
 with up2:
-    f_input = st.file_uploader('🔮 File Dự Báo (Input)', type=['xlsx', 'xls'])
+    f_input = st.file_uploader('🔮 Dữ liệu đầu vào cho kỳ dự báo (Excel)', type=['xlsx', 'xls'])
 
 history_file = load_monthly(f_train, True)
 target_file = load_monthly(f_input, False)
@@ -648,17 +652,22 @@ if history_file is not None:
     last = history_file.iloc[-1]
     last_period = periods(history_file)[-1]
     last_closed = last_period
-    if df_input_main is not None:
-        last_closed = min(last_closed, periods(df_input_main).max() - 2)
-        if ('Trạng thái' not in history_file and last_period + 1 in periods(target_file)
-                and last_closed == last_period):
-            # Dòng cuối có thể vẫn là số ước dù người dùng chọn kỳ xa hơn.
-            final = st.checkbox(f'Số thương phẩm tháng {last_period.strftime("%m/%Y")} đã chốt',
-                                value=False, key='latest_closed_' + signature(last_period, last[ENERGY]))
-            if not final:
-                last_closed = last_period - 1
-        if last_closed < last_period and last.get('Trạng thái') not in ('chốt', 'đã chốt'):
-            latest_issue_value = last_period, float(last[ENERGY])
+    status = last.get('Trạng thái')
+    if status is None and target_file is not None and last_period + 1 in periods(target_file):
+        status = st.radio(
+            f'Trạng thái sản lượng tháng {last_period.strftime("%m/%Y")} trong tệp lịch sử',
+            ['chốt', 'ước'], index=None, horizontal=True,
+            format_func={'chốt': 'Đã chốt', 'ước': 'Ước thực hiện'}.get,
+            key='latest_status_' + signature(last_period, last[ENERGY]),
+            help='Tệp chưa có cột Trạng thái. Chọn theo số liệu trong tệp đang nạp.')
+        if status is None:
+            st.info((f'Chọn trạng thái để hiển thị {last[ENERGY]:,.0f} kWh của tháng '
+                     f'{last_period.strftime("%m/%Y")} trên biểu đồ.').replace(',', '.'))
+        if status != 'chốt':
+            last_closed = last_period - 1
+    if status in ('ước', 'ước tính'):
+        latest_issue_value = last_period, float(last[ENERGY])
+    # Lưu toàn bộ thực hiện đã xác nhận để đối chiếu. forecast_one tự cắt theo từng ngày phát hành.
     df_train_main = closed_history(history_file, last_closed)
     if df_train_main.empty:
         st.warning('Chưa có tháng chốt trước kỳ phát hành đã chọn.')
@@ -677,7 +686,7 @@ tabs = st.tabs(['Tổng quan', 'Dữ liệu & lịch', '🧮 Tính hệ số k',
 with tabs[1]:
     st.subheader('Dữ liệu đầu vào')
     c1, c2, c3 = st.columns(3)
-    c1.metric('Tháng lịch sử', len(df_train_main) if df_train_main is not None else 0)
+    c1.metric('Số tháng đã chốt', len(df_train_main) if df_train_main is not None else 0)
     c2.metric('Tháng cần dự báo', len(df_input_main) if df_input_main is not None else 0)
     total_missing = 0
     for df in [df_train_main, df_input_main]:
@@ -880,7 +889,7 @@ if refresh_forecast:
 
 with tabs[3]:
     st.subheader('Dự báo điện thương phẩm tháng n+1')
-    st.write('Phát hành ngày 14 tháng n. Mô hình học từ các tháng đã chốt đến hết tháng n−1.')
+    st.write('Dự báo phát hành ngày 14 tháng n cho tháng n+1. Tập huấn luyện sử dụng điện thương phẩm đã chốt đến hết tháng n−1.')
     if df_train_main is None or df_input_main is None or snapshots is None:
         st.info('Cần tệp lịch sử đã chốt và tệp tháng đích hợp lệ.')
     elif st.button('Chạy dự báo', type='primary') or refresh_forecast:
@@ -908,36 +917,55 @@ with tabs[3]:
                 cards[1].metric(f'Dự báo Hybrid tháng {label} · thời tiết trong file',
                                 f"{row[FILE_FORECAST]:,.0f} kWh".replace(',', '.'))
                 st.caption('Cột theo file dùng thời tiết đã nhập cho tháng đích. Ngày lưu của các giá trị này chưa được xác minh.')
-            st.caption(f"Học từ {int(row['Số tháng học'])} tháng chốt đến {row['Tháng chốt cuối']}. "
+            st.caption(f"Huấn luyện trên {int(row['Số tháng học'])} tháng có số liệu đã chốt đến {row['Tháng chốt cuối']}. "
                        f"Thời tiết cho dự báo kỳ ngày 14: {row['Nguồn thời tiết']}.")
         targets = list(periods(res))
         chart_target = (targets[0] if len(targets) == 1 else
                         st.selectbox('Kỳ phân tích trên đồ thị', targets, index=len(targets)-1,
                                      format_func=lambda month: month.strftime('%m/%Y')))
         chart_row = res.iloc[targets.index(chart_target)]
-        closed = closed_history(df_train_main, chart_target - 2)
+        closed = closed_history(df_train_main, chart_target)
         estimate = chart_row.get(ESTIMATE)
-        if pd.isna(estimate):
+        archived = pd.notna(estimate)
+        if not archived:
             estimate = chart_row.get(ISSUE_VALUE)
-        st.subheader('Điện thương phẩm đã chốt và dự báo tháng ' + chart_target.strftime('%m/%Y'))
-        show_figure(issue_figure(closed, chart_target, chart_row, estimate), 'san_luong_' + str(chart_target))
-        st.caption('Điểm rời ở tháng phát hành là số ước nếu có. Các ký hiệu ở tháng kế tiếp là dự báo theo thông tin kỳ ngày 14.')
-        n_recent = min(12, len(closed) - 13)
-        visual_detail = pd.DataFrame()
+        settled_through = min(chart_target - 1, periods(closed).max())
+        end = min(chart_target - 1, settled_through + 1)
+        first = max(settled_through - 11, periods(closed).min() + 13)
+        n_recent = end.ordinal - first.ordinal + 1
+        replay = pd.DataFrame()
         if n_recent > 0:
             try:
-                with st.spinner('Đang tái lập các kỳ dự báo đã có số chốt...'):
-                    visual_detail = recent_validation(closed, snapshots, n_recent, MODEL_COLUMNS)
+                with st.spinner('Đang tái lập dự báo theo từng kỳ phát hành…'):
+                    replay = recent_validation(closed, snapshots, n_recent, end, MODEL_COLUMNS)
             except ValueError as exc:
-                st.warning(f'Chưa dựng được đồ thị kiểm định. {exc}')
+                st.warning(f'Chưa thể đối chiếu các kỳ dự báo. {exc}')
+        visual_detail = replay.dropna(subset=[ACTUAL]).tail(12) if not replay.empty else replay
+        st.subheader('Điện thương phẩm thực hiện và dự báo tháng ' + chart_target.strftime('%m/%Y'))
+        show_figure(issue_figure(closed, chart_target, chart_row, estimate, replay if not replay.empty else None,
+                                 estimate_archived=archived), 'san_luong_' + str(chart_target))
+        st.caption(f'Đường màu đậm biểu diễn điện thương phẩm đã chốt. Mỗi đường màu còn lại nối dự báo của cùng '
+                   f'một mô hình qua các kỳ. Điểm tháng {chart_target.strftime("%m/%Y")} là kết quả kỳ '
+                   f'{issue_for(chart_target):%d/%m/%Y}. Các điểm trước đó là dự báo tái lập từ dữ liệu lịch sử.')
+        last_actual = closed.loc[periods(closed) == chart_target - 1, ENERGY]
+        if not last_actual.empty:
+            text = (f'Điện thương phẩm thực hiện tháng {(chart_target - 1).strftime("%m/%Y")} '
+                    f'đã chốt {last_actual.iloc[0]:,.0f} kWh. Số này được cập nhật sau ngày phát hành '
+                    f'{issue_for(chart_target):%d/%m/%Y} và chỉ dùng để đối chiếu trong kỳ này.')
+            if archived:
+                text += (f' Ước thực hiện tại ngày 14 là {estimate:,.0f} kWh. '
+                         f'Chênh lệch ước trừ thực hiện là {estimate - last_actual.iloc[0]:+,.0f} kWh.')
+            st.caption(text.replace(',', '.'))
         if not visual_detail.empty:
-            st.subheader('Thực tế và dự báo lại theo từng tháng')
-            st.caption(f'{len(visual_detail)} tháng đã chốt gần nhất có đủ lịch sử. Mỗi dự báo chỉ học từ số đã chốt tại kỳ phát hành tương ứng. '
-                       'Cách vẽ dự báo và thực tế trên cùng trục thời gian dựa theo Hình 8–9 của GloElecLoad.')
+            st.subheader('Đối chiếu dự báo ngoài mẫu với điện thương phẩm thực hiện')
+            st.caption(f'{len(visual_detail)} tháng có sản lượng đã chốt. Mỗi tháng được dự báo theo dữ liệu '
+                       'có tại kỳ phát hành tương ứng. Cách đối chiếu chuỗi thực hiện với chuỗi dự báo '
+                       'được vận dụng từ Hình 8–9 của GloElecLoad.')
             show_figure(validation_figure(visual_detail, MODELS), 'thuc_te_va_du_bao_' + str(chart_target))
-            st.subheader('Tháng nào dự báo cao hoặc thấp?')
+            st.subheader('Sai lệch dự báo điện thương phẩm theo tháng')
             show_figure(validation_figure(visual_detail, MODELS, errors=True), 'sai_so_' + str(chart_target))
-            st.caption('Cột trên 0 là dự báo cao hơn thực tế. Cột dưới 0 là dự báo thấp hơn. Biểu tượng máy ảnh trên mỗi đồ thị cho tải PNG.')
+            st.caption('Sai lệch bằng sản lượng dự báo trừ sản lượng thực hiện. Giá trị dương biểu thị dự báo cao, '
+                       'giá trị âm biểu thị dự báo thấp. Có thể tải hình PNG bằng biểu tượng máy ảnh.')
             focus = st.selectbox('Phân tích sai số của mô hình',
                                  [m for m in MODELS if visual_detail[m].notna().any()])
             observed = visual_detail.dropna(subset=[focus])
@@ -950,12 +978,18 @@ with tabs[3]:
                          f'dự báo {direction} hơn số chốt {abs(delta.at[worst])/1e6:.2f} triệu kWh.')
             else:
                 st.write(f'{focus} trùng với số chốt trong cả {len(observed)} tháng đối chiếu.')
-        elif n_recent <= 0:
+        else:
             st.info('Đồ thị sai số cần ít nhất 14 tháng đã chốt liên tục để có một kỳ đối chiếu.')
+        st.subheader('Điện thương phẩm bình quân ngày theo tháng và năm')
+        show_figure(daily_energy_figure(closed), 'thuong_pham_binh_quan_' + str(chart_target))
+        st.caption('Mỗi ô bằng điện thương phẩm đã chốt của tháng chia cho số ngày dương lịch '
+                   '(triệu kWh/ngày). Ô trắng là tháng chưa có số chốt. Hình 6 của GloElecLoad phân tích '
+                   'phân bố công suất phụ tải AEMO theo vùng. Dữ liệu thương phẩm Tây Ninh cho phép so sánh '
+                   'sản lượng bình quân giữa các tháng. Để phân tích phụ tải đỉnh (MW) cần số đo theo chu kỳ trong ngày.')
         main_cols = [c for c in [*MODELS, FILE_FORECAST] if c in res and res[c].notna().any()]
         st.dataframe(res[['Năm', 'Tháng', *main_cols]], hide_index=True, column_config={
             name: st.column_config.NumberColumn(format='localized', step=1) for name in main_cols})
-        st.subheader('Độ tin cậy của số ước tháng phát hành')
+        st.subheader('Kiểm định sản lượng ước thực hiện tại ngày phát hành')
         audit_rows = []
         for (_, record), target in zip(res.iterrows(), periods(res)):
             pairs = estimate_pairs(df_train_main, snapshots, target)
@@ -989,10 +1023,10 @@ with tabs[3]:
 
 with tabs[4]:
     st.subheader('Kiểm định theo ngày phát hành')
-    st.write('Mỗi mốc chỉ học từ số chốt đến n−1. Thời tiết đầu vào lấy từ bản lưu ngày 14 hoặc trung bình cùng tháng trong các năm đã chốt. '
+    st.write('Tại mỗi kỳ, tập huấn luyện chỉ gồm các tháng đã chốt đến hết n−1. Thời tiết đầu vào lấy từ bản lưu ngày 14 hoặc trung bình cùng tháng trong các năm đã chốt. '
              'Ngày tương đương lấy từ bản lưu của kỳ hoặc lịch tham chiếu của dự án với k mặc định và 0 ngày cắt điện theo kế hoạch.')
     st.caption('Giữ các kỳ cuối để kiểm tra sau khi đã chọn phương án trên giai đoạn phát triển. '
-               'Chừa một tháng đệm vì tại ngày 14 chưa có số chốt của tháng phát hành. Seed 42 và cấu hình mô hình cố định. Các dòng cùng tập so sánh dùng đúng cùng tháng.')
+               'Tách một tháng đệm để phản ánh độ trễ chốt số liệu. Cấu hình mô hình và tham số khởi tạo ngẫu nhiên được giữ cố định. Các dòng cùng tập so sánh dùng đúng cùng tháng.')
     available = len(df_train_main) - 13 if df_train_main is not None else 0
     if available < 3 or snapshots is None:
         st.info('Cần ít nhất 16 tháng liên tục đã chốt và bảng ngày 14 hợp lệ nếu đã nạp.')
@@ -1019,11 +1053,11 @@ with tabs[4]:
         st.caption('MAE và RMSE dùng kWh. MAPE, sMAPE và WAPE dùng %. Bias dương là dự báo cao. Mỗi kỳ tương ứng một tháng Tây Ninh.')
         st.dataframe(metrics, hide_index=True)
         final = detail.loc[detail['Giai đoạn'].eq('Kiểm tra cuối')]
-        st.markdown('**Thực tế và dự báo trong giai đoạn kiểm tra cuối**')
+        st.markdown('**Điện thương phẩm thực hiện và dự báo trên tập kiểm tra cuối kỳ**')
         show_figure(validation_figure(final, MODELS), 'kiem_tra_cuoi')
         st.dataframe(detail, hide_index=True)
         model = st.selectbox('Mô hình xem sai số từng tháng', [m for m in MODELS if detail[m].notna().any()])
-        st.markdown('**Số ước có giúp dự báo tháng kế tiếp tốt hơn?**')
+        st.markdown('**Ảnh hưởng của biến ước thực hiện đến sai số dự báo tháng kế tiếp**')
         paired = final.dropna(subset=[LAG_MODEL, EST_MODEL])
         if paired.empty:
             st.write(f'Có 0/{len(final)} tháng kiểm tra so được hai nhánh Hybrid có và không có số ước. '
@@ -1046,8 +1080,8 @@ with tabs[0]:
         res = st.session_state.res_output
         st.dataframe(res[['Năm', 'Tháng', ISSUE, 'Tháng chốt cuối', *[m for m in MODELS if res[m].notna().any()]]], hide_index=True)
     else:
-        st.write('Nạp hai file Excel của đơn vị, chọn tháng cần dự báo rồi mở tab Dự báo. Hệ số ngày có thể tính từ điện nhận/giao.')
-    st.caption('Ví dụ kỳ 14/11 dự báo tháng 12. Tháng 10 là tháng chốt gần nhất. Số ước tháng 11 được lưu riêng để thử giá trị dự báo bổ sung.')
+        st.write('Nạp hai tệp Excel của đơn vị, chọn tháng cần dự báo và mở mục Dự báo. Hệ số ngày tương đương có thể tính từ sản lượng điện nhận và điện giao.')
+    st.caption('Ví dụ kỳ 14/11 dự báo tháng 12. Tháng 10 là tháng chốt gần nhất. Số ước thực hiện tháng 11 có thể dùng làm biến giải thích khi có đủ dữ liệu lưu theo kỳ phát hành.')
 
 with tabs[5]:
     st.subheader('Xuất kết quả dự báo')
