@@ -35,7 +35,7 @@ def issue_figure(closed, target, forecast, estimate):
         fig.add_scatter(x=[(target - 1).start_time], y=[estimate / 1e6], mode='markers',
                         name='Ước tháng phát hành', marker=dict(symbol='circle-open', size=12, color='#5e6870'))
     for name in MODELS:
-        if pd.notna(forecast[name]):
+        if pd.notna(forecast.get(name)):
             fig.add_scatter(x=[target.start_time], y=[forecast[name] / 1e6], name=name,
                             mode='markers', marker=dict(symbol=MARKERS[name], size=11, color=COLORS[name]))
     return format_chart(fig, 'Điện thương phẩm (triệu kWh)')
@@ -47,7 +47,7 @@ def validation_figure(detail, models, *, errors=False):
     if not errors:
         add_closed(fig, dates, detail[ACTUAL])
     for name in models:
-        if not detail[name].notna().any():
+        if name not in detail or not detail[name].notna().any():
             continue
         if errors:
             delta = (detail[name] - detail[ACTUAL]) / 1e6
