@@ -129,15 +129,18 @@ def render_empirical_k_calculator(holiday_dates, outage_dates_map, k_default,
         st.info('Chọn ít nhất một năm dữ liệu.')
         return
     channels = {key: v for key, v in all_channels.items() if key[0] in chosen_years}
-    today = dt.date.today()
+    today = pd.Timestamp.now(tz='Asia/Ho_Chi_Minh').date()
     next_month = today.replace(day=28) + dt.timedelta(days=4)
+    if forecast_input is not None and not forecast_input.empty:
+        last = forecast_input.sort_values(['Năm', 'Tháng']).iloc[-1]
+        next_month = dt.date(int(last['Năm']), int(last['Tháng']), 1)
     c1, c2, c3 = st.columns(3)
     with c1:
         target_y = int(st.number_input('Năm dự báo', min_value=2000, max_value=2100,
-                                       value=next_month.year, step=1, key='daily_k_target_year'))
+                                       value=next_month.year, step=1, key=f'daily_k_target_year_{next_month:%Y%m}'))
     with c2:
         target_m = int(st.selectbox('Tháng dự báo', list(range(1, 13)),
-                                    index=next_month.month - 1, key='daily_k_target_month'))
+                                    index=next_month.month - 1, key=f'daily_k_target_month_{next_month:%Y%m}'))
     first_target = dt.date(target_y, target_m, 1)
     prev = first_target - dt.timedelta(days=1)
     as_of = dt.date(prev.year, prev.month, 14)

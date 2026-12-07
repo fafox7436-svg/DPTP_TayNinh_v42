@@ -44,9 +44,9 @@ def input_template() -> bytes:
         'Huong_dan': pd.DataFrame({'Sheet': ['Lich_su', 'Du_bao', 'Ban_luu_14', 'Ban_luu_14', 'Đơn vị'],
             'Nội dung': [
                 'Một dòng mỗi tháng đã chốt. Có thể thêm Nhiệt độ TB và Độ ẩm. Nếu có cả số ước, thêm Trạng thái ghi Chốt hoặc Ước cho từng dòng.',
-                'Mỗi dòng là tháng đích của một lần phát hành. Ví dụ tháng 12/2026 cần số chốt đến hết tháng 10/2026.',
-                'Ngày phát hành 14/11/2026 đi với ước cả tháng 11 tại thời điểm phát hành. Các cột thời tiết và ngày tương đương là kế hoạch cho tháng 12.',
-                'Chỉ dùng số đã lưu tại kỳ phát hành. Để trống trường chưa có. Có thể nạp từ sheet Ban_luu_14 của báo cáo đã xuất.',
+                'Mỗi dòng là tháng đích của một lần phát hành. Huấn luyện đến tháng liền trước tháng phát hành.',
+                'Ngày 14 tháng phát hành đi với số ước cả tháng đó. Thời tiết và ngày tương đương kế hoạch thuộc tháng đích.',
+                'Chỉ dùng số đã lưu tại kỳ phát hành. Để trống trường chưa có. Có thể nạp từ báo cáo kỳ trước trong ô bản lưu.',
                 'Thương phẩm và số ước dùng kWh, nhiệt độ dùng °C, độ ẩm dùng %.'
             ]})
     })
